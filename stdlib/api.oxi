@@ -62,14 +62,14 @@ fun content_type(p <str>) <str> {
     "application/octet-stream"
 }
 
-fun file(p <str>, status <int> = 200) <Res || FileRes> {
+fun file(p <str>, status <int> = 200) <Res> || <FileRes> {
     give fail_with(404, "not found") unless __is_file(p)
     size := __file_size(p)
     give fail_with(404, "not found") when is_error(size)
     FileRes(status, {"Content-Type": content_type(p)}, p, size)
 }
 
-fun static_dir(req <map>, root <str>) <Res || FileRes> {
+fun static_dir(req <map>, root <str>) <Res> || <FileRes> {
     rel <str> := req["path"]
     rel = rel + "index.html" when __ends_with(rel, "/")
     rel = __strip_left(rel, "/")
@@ -188,7 +188,7 @@ App includes {
         }
     }
 
-    fun dispatch(req <map>) <Res || FileRes> {
+    fun dispatch(req <map>) <Res> || <FileRes> {
         key := req["method"] + " " + req["path"]
         handler, params := option {
             has(self.routes, key) -> {
@@ -219,7 +219,7 @@ App includes {
     }
 }
 
-fun match_segments(segments <array>, segs <array>) <map || None> {
+fun match_segments(segments <array>, segs <array>) <map> || <None> {
     count := len(segs)
     fixed := len(segments)
     last_param, last_name := segments[fixed - 1]
@@ -296,7 +296,7 @@ fun miss(routes <map>, dynamic <array>, path <str>) <Res> {
     }
 }
 
-fun to_res(v <generic>) <Res || FileRes> {
+fun to_res(v <generic>) <Res> || <FileRes> {
     option {
         type(v) == "Res" or type(v) == "FileRes" -> {
             v
@@ -312,7 +312,7 @@ fun to_res(v <generic>) <Res || FileRes> {
 
 fun elapsed_ms(started <int>) <int> { (__time_monotonic() - started) / 1000000 }
 
-fun read_request(conn <int>, header_ms <int> = default_header_timeout, body_ms <int> = default_body_timeout) <map || Res || None> {
+fun read_request(conn <int>, header_ms <int> = default_header_timeout, body_ms <int> = default_body_timeout) <map> || <Res> || <None> {
     started <int> := __time_monotonic()
     buf <str> := net.receive(conn, read_size)
     repeat when buf != "" and not __contains_str(buf, "\r\n\r\n") and __byte_len(buf) <= head_limit {
@@ -379,7 +379,7 @@ fun read_request(conn <int>, header_ms <int> = default_header_timeout, body_ms <
     {"method": request_line[0], "version": request_line[2], "path": path, "params": {}, "query": query, "headers": headers, "body": body}
 }
 
-fun content_length(headers <map>) <Error || Value> {
+fun content_length(headers <map>) <Error> || <Value> {
     option {
         has(headers, "content-length") -> {
             raw := __trim(headers["content-length"])
@@ -392,7 +392,7 @@ fun content_length(headers <map>) <Error || Value> {
     }
 }
 
-fun read_body(conn <int>, so_far <str>, length <int>, body_ms <int> = default_body_timeout) <str || Res> {
+fun read_body(conn <int>, so_far <str>, length <int>, body_ms <int> = default_body_timeout) <str> || <Res> {
     have <int> := __byte_len(so_far)
     option {
         have >= length -> {

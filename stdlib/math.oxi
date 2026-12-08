@@ -1,4 +1,4 @@
-fun abs(x <int> || <float>) <int || float> {
+fun abs(x <int> || <float>) <int> || <float> {
     option {
         x >= 0 -> {
             x
@@ -9,7 +9,7 @@ fun abs(x <int> || <float>) <int || float> {
     }
 }
 
-fun min(a <int> || <float>, b <int> || <float>) <int || float> {
+fun min(a <int> || <float>, b <int> || <float>) <int> || <float> {
     option {
         a <= b -> {
             a
@@ -20,7 +20,7 @@ fun min(a <int> || <float>, b <int> || <float>) <int || float> {
     }
 }
 
-fun max(a <int> || <float>, b <int> || <float>) <int || float> {
+fun max(a <int> || <float>, b <int> || <float>) <int> || <float> {
     option {
         a >= b -> {
             a
@@ -41,7 +41,7 @@ fun pow(base <int>, exp <int>) <int> {
     result
 }
 
-fun clamp(x <int> || <float>, lo <int> || <float>, hi <int> || <float>) <int || float> {
+fun clamp(x <int> || <float>, lo <int> || <float>, hi <int> || <float>) <int> || <float> {
     option {
         x < lo -> {
             lo
@@ -130,7 +130,7 @@ fun lcm(a <int>, b <int>) <int> {
     }
 }
 
-fun factorial(n <int>) <int || Error<negative>> {
+fun factorial(n <int>) <int> || <Error<negative>> {
     result <int> := 1
     i <int> := 2
     repeat when i <= n {
@@ -164,7 +164,7 @@ fun trunc(x <int> || <float>) <int> {
 
 fun hypot(a <int> || <float>, b <int> || <float>) <float> { sqrt(a * a + b * b) }
 
-fun fmod(a <int> || <float>, b <int> || <float>) <int || float> { a - trunc(a / b) * b }
+fun fmod(a <int> || <float>, b <int> || <float>) <int> || <float> { a - trunc(a / b) * b }
 
 fun degrees(rad <int> || <float>) <float> { rad * 180.0 / PI }
 

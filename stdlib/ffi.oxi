@@ -28,6 +28,6 @@ fun read(ptr, type <str>, index = 0) <generic> { __ffi_read(ptr, type, index) }
 
 fun write(ptr, type <str>, value, index = 0) { __ffi_write(ptr, type, value, index) }
 
-fun string(ptr, len = None) <str || None> { __ffi_string(ptr, len) }
+fun string(ptr, len = None) <str> || <None> { __ffi_string(ptr, len) }
 
 fun cstring(s <str>) <int> { __ffi_cstring(s) }

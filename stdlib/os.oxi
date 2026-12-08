@@ -8,11 +8,11 @@ fun write_stdin(proc <int>, text <str>) { __process_write(proc, text) }
 
 fun close_stdin(proc <int>) { __process_close_stdin(proc) }
 
-fun read_output_line(proc <int>) <str || None> { __process_read_line(proc) }
+fun read_output_line(proc <int>) <str> || <None> { __process_read_line(proc) }
 
 fun read_output(proc <int>) <str> { __process_read_all(proc) }
 
-fun wait(proc <int>, timeout_ms = None) <int || None> { __process_wait(proc, timeout_ms) }
+fun wait(proc <int>, timeout_ms = None) <int> || <None> { __process_wait(proc, timeout_ms) }
 
 fun kill(proc <int>, signal <str> = "TERM") { __process_kill(proc, signal) }
 
@@ -26,7 +26,7 @@ fun name() <str> { __os_name() }
 
 fun arch() <str> { __os_arch() }
 
-fun env_get(key <str>) <str || None> { __env_get(key) }
+fun env_get(key <str>) <str> || <None> { __env_get(key) }
 
 fun env_set(key <str>, val <str>) { __env_set(key, val) }
 
@@ -38,15 +38,15 @@ fun args() <array> { __args }
 
 fun chdir(path <str>) { __chdir(path) }
 
-fun list_dir(path <str>) <array || Error> { __list_dir(path) }
+fun list_dir(path <str>) <array> || <Error> { __list_dir(path) }
 
 fun walk_dir(path <str>) <array> { __walk_dir(path) }
 
-fun mkdir(path <str>) <None || Error> { __mkdir(path) }
+fun mkdir(path <str>) <None> || <Error> { __mkdir(path) }
 
-fun rmdir(path <str>) <None || Error> { __rmdir(path) }
+fun rmdir(path <str>) <None> || <Error> { __rmdir(path) }
 
-fun remove_file(path <str>) <None || Error> { __remove(path) }
+fun remove_file(path <str>) <None> || <Error> { __remove(path) }
 
 fun is_dir(path <str>) <bool> { __is_dir(path) }
 

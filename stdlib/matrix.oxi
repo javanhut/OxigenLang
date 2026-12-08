@@ -156,7 +156,7 @@ Matrix includes {
         new_diagonal
     }
 
-    fun trace() <int || float> {
+    fun trace() <int> || <float> {
         option {
             self.row_size != self.col_size -> {
                 <fail>(<Error<not_square>>("Trace needs a square matrix: got {self.row_size}x{self.col_size}"))
@@ -169,7 +169,7 @@ Matrix includes {
         total
     }
 
-    fun determinant() <int || float> {
+    fun determinant() <int> || <float> {
         option {
             self.row_size != self.col_size -> {
                 <fail>(<Error<not_square>>("Determinant needs a square matrix: got {self.row_size}x{self.col_size}"))

@@ -1,8 +1,8 @@
 fun now() <int> { __dt_now() }
 
-fun format(ts <int>, fmt <str>) <str || Error> { __dt_format(ts, fmt) }
+fun format(ts <int>, fmt <str>) <str> || <Error> { __dt_format(ts, fmt) }
 
-fun parse(text <str>, fmt <str>) <int || Error> { __dt_parse(text, fmt) }
+fun parse(text <str>, fmt <str>) <int> || <Error> { __dt_parse(text, fmt) }
 
 fun year(ts <int>) <int> { int(__dt_format(ts, "%Y")) }
 
@@ -16,6 +16,6 @@ fun minute(ts <int>) <int> { int(__dt_format(ts, "%M")) }
 
 fun second(ts <int>) <int> { int(__dt_format(ts, "%S")) }
 
-fun weekday(ts <int>) <str || Error> { __dt_format(ts, "%A") }
+fun weekday(ts <int>) <str> || <Error> { __dt_format(ts, "%A") }
 
-fun iso8601(ts <int>) <str || Error> { __dt_format(ts, "%Y-%m-%dT%H:%M:%SZ") }
+fun iso8601(ts <int>) <str> || <Error> { __dt_format(ts, "%Y-%m-%dT%H:%M:%SZ") }

@@ -84,7 +84,7 @@ fun includes(arr <array>, val <generic>) <bool> {
 
 fun sort(arr <array>) <array> { __sort(arr) }
 
-fun sum(arr <array>) <int || float> {
+fun sum(arr <array>) <int> || <float> {
     total <generic> := 0
     each x in arr {
         total = total + x
@@ -92,7 +92,7 @@ fun sum(arr <array>) <int || float> {
     total
 }
 
-fun product(arr <array>) <int || float> {
+fun product(arr <array>) <int> || <float> {
     total <generic> := 1
     each x in arr {
         total = total * x
@@ -100,7 +100,7 @@ fun product(arr <array>) <int || float> {
     total
 }
 
-fun min(arr <array>) <generic || Error<empty>> {
+fun min(arr <array>) <generic> || <Error<empty>> {
     option {
         len(arr) == 0 -> {
             <Error<empty>>("min of empty array")
@@ -120,7 +120,7 @@ fun min(arr <array>) <generic || Error<empty>> {
     }
 }
 
-fun max(arr <array>) <generic || Error<empty>> {
+fun max(arr <array>) <generic> || <Error<empty>> {
     option {
         len(arr) == 0 -> {
             <Error<empty>>("max of empty array")
@@ -178,7 +178,7 @@ fun count(arr <array>, pred <generic>) <int> {
     n
 }
 
-fun find(arr <array>, pred <generic>) <generic || Error<not_found>> {
+fun find(arr <array>, pred <generic>) <generic> || <Error<not_found>> {
     matches <array> := filter(arr, pred)
     option {
         len(matches) == 0 -> {
@@ -220,7 +220,7 @@ fun index_of(arr <array>, val <generic>) <int> {
     idx
 }
 
-fun find_where(arr <array>, key <generic>, val <generic>) <map || None> {
+fun find_where(arr <array>, key <generic>, val <generic>) <map> || <None> {
     each x in arr {
         give x when type(x) == "MAP" and has(x, key) and x[key] == val
     }

@@ -8,7 +8,7 @@ fun index(req <map>) <map> {
     {"service": "oxigen api", "routes": ["/", "/users/:id", "/echo"]}
 }
 
-fun show_user(req <map>) <map || api.Res> {
+fun show_user(req <map>) <map> || <api.Res> {
     id <str> := req.params["id"]
     option {
         has(users, id) -> {

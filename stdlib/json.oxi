@@ -8,7 +8,7 @@ fun stringify(val <generic>) <str> { __json_stringify(val) }
 
 fun read(path <str>) <generic> { parse(io.read_file(path)) }
 
-fun write(path <str>, val <generic>) <None || Error> { io.write_file(path, stringify(val)) }
+fun write(path <str>, val <generic>) <None> || <Error> { io.write_file(path, stringify(val)) }
 
 fun get_in(obj <map>, path <str>) <generic> {
     parts := strings.split(path, ".")

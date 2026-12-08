@@ -36,9 +36,9 @@ fun stream_put(url <str>, body <str>, headers <map> = {"Content-Type": "applicat
 
 fun stream_patch(url <str>, body <str>, headers <map> = {"Content-Type": "application/json"}) <int> { open_stream(url, "PATCH", headers, body) }
 
-fun read_line(stream <int>, timeout_ms <int> = 0) <str || None> { __net_http_read_line(stream, timeout_ms) }
+fun read_line(stream <int>, timeout_ms <int> = 0) <str> || <None> { __net_http_read_line(stream, timeout_ms) }
 
-fun read_chunk(stream <int>, max <int> = 4096, timeout_ms <int> = 0) <str || None> { __net_http_read(stream, max, timeout_ms) }
+fun read_chunk(stream <int>, max <int> = 4096, timeout_ms <int> = 0) <str> || <None> { __net_http_read(stream, max, timeout_ms) }
 
 fun connect(host <str>, port <int>) <int> { __net_tcp_connect(host, port) }
 

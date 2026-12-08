@@ -8,7 +8,7 @@ fun stringify(val <map>) <str> { __toml_stringify(val) }
 
 fun read(path <str>) <map> { parse(io.read_file(path)) }
 
-fun write(path <str>, val <map>) <None || Error> { io.write_file(path, stringify(val)) }
+fun write(path <str>, val <map>) <None> || <Error> { io.write_file(path, stringify(val)) }
 
 fun get_in(tbl <map>, path <str>) <generic> {
     parts := strings.split(path, ".")

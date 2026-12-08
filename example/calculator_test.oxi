@@ -4,7 +4,7 @@ fun sub(a <int>, b <int>) <int> { a - b }
 
 fun mul(a <int>, b <int>) <int> { a * b }
 
-fun safe_div(a <int>, b <int>) <Error<div_by_zero> || Value> {
+fun safe_div(a <int>, b <int>) <Error<div_by_zero>> || <Value> {
     option {
         b == 0 -> {
             <Error<div_by_zero>>("cannot divide by zero")
