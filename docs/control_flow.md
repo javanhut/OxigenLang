@@ -196,16 +196,13 @@ Postfix guards do **not** work on:
 
 ## Angle Forms and Error Flow
 
-Oxigen uses angle forms for several related jobs:
+Inside an angle form is always a type, and Oxigen enforces it. Position decides what is done with that type:
 
-- type annotations and zero-initialization in declaration position
-- value constructors in expression position
-- effect handlers and transformations in expression position
-- entry points with `main` for code that runs only when executed directly
+- declared and zero-initialized in declaration position
+- constructed, converted, or propagated (`<fail>`) at the start of an expression
+- guaranteed as a value (`<guard>`) after a completed expression
 
-The same bracket family is used consistently, but meaning comes from position.
-
-For the full model, including declaration-time types, constructors, normalization, and postfix effects in one place, see [Angle Forms](angle_forms.md).
+For the full model, including declaration-time types, constructors, normalization, and value guarantees in one place, see [Angle Forms](angle_forms.md).
 
 ### Declaration Position
 
@@ -231,7 +228,7 @@ At the start of an expression, `<...>` is a constructor or angle operator:
 <fail>("missing config")
 ```
 
-After an already-completed expression, `<...>` is a postfix effect:
+After an already-completed expression, `<guard>` guarantees a value:
 
 ```oxi
 read_file("config") <guard>("")
@@ -348,7 +345,7 @@ result := fail "boom" guard err -> err.msg
 
 ## Standalone Logging with `log`
 
-`<log>` is a standalone logging utility that writes timestamped, tagged messages to stdout.
+`<log>` is built in (no import) and writes timestamped messages to stdout under a type or tag.
 
 ```oxi
 <log>("server started")

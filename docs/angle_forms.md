@@ -1,17 +1,22 @@
 # OxigenLang Angle Forms
 
-Angle forms are one of Oxigen's core syntax families. The same `<...>` bracket shape is reused throughout the language for several different purposes:
+Angle forms are one of Oxigen's core syntax families, and they follow one rule:
 
-- type annotations in declarations
-- zero-initialization targets
-- typed walrus conversion
-- value constructors (creating error and success values)
-- explicit error and result handling
-- postfix effects on expressions (recovery with `guard`)
-- standalone logging with `<log>`
-- entry point marking with `main`
+> **Whatever is inside `<...>` is the type a value is, or must become — and Oxigen enforces it.**
 
-The syntax stays the same, but the meaning depends on where the angle form appears in a statement.
+In Oxigen, syntax is behavior, not convention. Python's `x: int` is a hint the interpreter ignores; Oxigen's `x <int>` is checked, and it also controls mutability. Because the type is carried by the brackets, the same shape can do everything a type needs to do:
+
+- **declare** it — type annotations that are enforced, with mutability rules
+- **zero-initialize** it — `count <int>` creates the zero value of that type
+- **convert** to it — typed walrus conversion
+- **construct** it — `<Error>(...)` and `<Value>(...)` build error and success values
+- **propagate** it — `<fail>(...)` raises the error type, halting until something catches it
+- **resolve uncertainty** — `<type<Error || Value>>(...)` gives a value whose kind isn't known yet but whose type still is
+- **guarantee** it — `expr <guard>(fallback)` ensures a value comes out, never an error
+- **log** by it — `<log<info>>`, `<log<Error<network>>>` log under a type or tag; built in, no import
+- **test** — `<test>("name") { ... }` declares a test case, run by `oxigen test` (see [Testing](testing.md))
+
+Where the angle form sits (after a name, at the start of an expression, after an expression) tells you *which* of these is happening; what's inside always tells you the type.
 
 This guide explains every angle form from scratch. If you have never written Oxigen before, start here.
 
@@ -19,17 +24,17 @@ This guide explains every angle form from scratch. If you have never written Oxi
 
 ## Mental Model: How to Read Angle Forms
 
-Whenever you see `<...>` in Oxigen, look at what comes **before** the opening `<` bracket. That tells you what the angle form is doing:
+Whenever you see `<...>` in Oxigen, the inside is a **type**. Look at what comes **before** the opening `<` bracket to see what is being done with that type:
 
 | What comes before `<` | What `<...>` means | Example |
 |---|---|---|
-| A variable name | Type annotation — declares what type this variable holds | `name <str> = "hello"` |
-| A function's parameter list `)` | Return type — declares what type the function returns | `fun area(w <int>, h <int>) <int>` |
-| The keyword `as` or just `<type>` after a name | Zero-initialize — create an empty value of this type | `count <int>` |
-| Nothing (start of expression) | Constructor or utility — build a value, transform, or log | `<Error>("failed")`, `<log>("msg")` |
-| A completed expression | Effect — recover from an error on that expression | `expr <guard>("fallback")` |
+| A variable name | Declare — this variable holds this type (enforced) | `name <str> = "hello"` |
+| A function's parameter list `)` | Return type — the function must return this type | `fun area(w <int>, h <int>) <int>` |
+| The keyword `as` or just `<type>` after a name | Zero-initialize — the zero value of this type | `count <int>` |
+| Nothing (start of expression) | Construct, convert, propagate, or log as this type | `<Error>("failed")`, `<fail>("msg")`, `<log<info>>("msg")` |
+| A completed expression | Guarantee — the result is a value, never an error | `expr <guard>("fallback")` |
 
-One bracket family, multiple roles. Position is everything.
+One rule — the brackets carry the type — and position picks the action.
 
 ---
 
@@ -721,9 +726,9 @@ Ask yourself:
 
 ## 9. Error Recovery with `guard`
 
-`guard` catches propagating errors and replaces them with a fallback value. It converts a tier-1 propagating error back into normal program flow.
+`guard` guarantees a value. An expression that might fail is really `Error || Value`; `<guard>` resolves that to `Value` by catching a propagating error and supplying a fallback in its place. It converts a tier-1 propagating error back into normal program flow.
 
-Think of `guard` as a safety net: "try this expression, but if it fails, use this fallback instead."
+Think of `guard` as a promise about the result's type: "whatever happens on the left, what comes out is a value."
 
 ### Angle Form (Preferred)
 
@@ -740,7 +745,7 @@ name := read_name() <guard>("Guest")
 **Breaking down the syntax:**
 
 1. `read_name()` — the expression that might fail
-2. `<guard>` — the angle effect that says "catch errors from the left expression"
+2. `<guard>` — the angle form that guarantees the left expression yields a value, catching any error
 3. `("Guest")` — the fallback value to use if the left expression fails
 
 ### With a Binding (Keyword Form)
@@ -770,7 +775,7 @@ profile := fetch_profile() <guard<Error<retry_error>>>("Guest")
 **Breaking down the syntax:**
 
 1. `fetch_profile()` — the expression that might fail
-2. `<guard` — start of the guard effect
+2. `<guard` — start of the guard form
 3. `<Error<retry_error>>` — the tag filter: only catch errors tagged `retry_error`
 4. `>` — close the guard angle bracket
 5. `("Guest")` — the fallback
@@ -812,9 +817,9 @@ Here:
 
 ## 10. Logging with `<log>`
 
-`<log>` is a standalone logging utility that writes timestamped messages to **stdout**. It is a prefix-position angle form — you call it on its own, not after an expression.
+`<log>` is built into the language — no import — and writes timestamped messages to **stdout**. It is a prefix-position angle form — you call it on its own, not after an expression.
 
-Think of `<log>` as a simple, structured way to record what your program is doing.
+Like every angle form, what goes inside is a type: `<log<info>>`, `<log<Error>>`, `<log<Error<network>>>` log a message under that type or tag, and given an in-scope error value, `<log>` uses that error's message.
 
 ### Basic Form
 
@@ -822,7 +827,7 @@ Think of `<log>` as a simple, structured way to record what your program is doin
 <log>("server started")
 ```
 
-This prints the following to stderr:
+This prints the following to stdout:
 
 ```
 2026-03-28 14:30:00: server started
@@ -932,7 +937,7 @@ Both print:
 
 ### Return Value
 
-`<log>` always returns `None`. It exists purely for its side effect (writing to stderr). You would not normally assign its result to a variable, but if you do:
+`<log>` always returns `None`. It exists purely for its side effect (writing to stdout). You would not normally assign its result to a variable, but if you do:
 
 ```oxi
 x := <log>("hello")
@@ -952,18 +957,12 @@ x := <log>("hello")
 
 ### When to Use `<log>`
 
-Use `<log>` whenever you want to record what your program is doing without affecting its output:
+Use `<log>` whenever you want to record what your program is doing:
 
 - **Debugging:** Add `<log<debug>>("entering parse loop")` to trace execution flow.
 - **Error reporting:** After catching an error with `guard` or `option`, log the details with `<log<Error>>(err.msg)`.
 - **Monitoring:** Log important events like `<log<info>>("user {user_id} logged in")` for later review.
 - **Diagnostics:** Use nested tags like `<log<perf<slow>>>("query took 3.2s")` to categorize performance observations.
-
-Because `<log>` writes to stderr, you can redirect logs to a file while keeping your program's stdout output separate:
-
-```bash
-oxigen my_program.oxi 2> app.log
-```
 
 ---
 
@@ -1375,7 +1374,7 @@ Log what you are about to do, then guard the operation with a fallback:
 result := fetch_data() <guard>("cached fallback")
 ```
 
-Why it works: `<log>` writes a timestamped message to stderr. Then `fetch_data()` runs. If it fails, `<guard>` catches the error and replaces it with `"cached fallback"`. The log line is always written, regardless of whether `fetch_data()` succeeds or fails.
+Why it works: `<log>` writes a timestamped message to stdout. Then `fetch_data()` runs. If it fails, `<guard>` catches the error and replaces it with `"cached fallback"`. The log line is always written, regardless of whether `fetch_data()` succeeds or fails.
 
 ### Recipe: Log After Catching an Error
 
@@ -1392,7 +1391,7 @@ option {
 }
 ```
 
-Why it works: `<type<Error || Value>>` catches any propagating error and turns it into an error value. The `option` block checks whether the result is an error. If so, it logs the error message to stderr with `<log<Error>>` and returns a fallback. If the call succeeded, it unwraps the value.
+Why it works: `<type<Error || Value>>` catches any propagating error and turns it into an error value. The `option` block checks whether the result is an error. If so, it logs the error message to stdout with `<log<Error>>` and returns a fallback. If the call succeeded, it unwraps the value.
 
 ### Recipe: Normalize and Branch
 
@@ -1532,24 +1531,32 @@ Used at the start of an expression to construct or transform:
 
 ### Logging (standalone)
 
-Used as a standalone statement to write timestamped messages to stderr:
+Used as a standalone statement to write timestamped messages to stdout, under a type or tag:
 
 ```oxi
-<log>("message")                       // log message to stderr
-<log<tag>>("message")                  // log with tag to stderr
+<log>("message")                       // log message to stdout
+<log<tag>>("message")                  // log with tag to stdout
 <log<Error>>("message")                // log with Error tag
 <log<Error<sub_tag>>>("message")       // log with nested tags
 <log<tag>>                             // log tag only (no message)
 ```
 
-### Effect-side (postfix position)
+### Guarantee-side (postfix position)
 
-Used after a completed expression to apply recovery:
+Used after a completed expression to guarantee it yields a value:
 
 ```oxi
-expr <guard>("fallback")                        // recover with fallback value
-expr <guard<Error<tag>>>("fallback")            // recover only if tag matches
+expr <guard>("fallback")                        // guarantee a value: fallback on any error
+expr <guard<Error<tag>>>("fallback")            // guarantee a value only for errors with this tag
 expr guard err -> fallback_expr                 // recover with error binding (keyword form)
+```
+
+### Test blocks
+
+Declares a test case for `oxigen test` (see [Testing](testing.md)):
+
+```oxi
+<test>("name") { expect(1 + 1).eq(2) }
 ```
 
 ### Block-level (keyword syntax)
@@ -1566,14 +1573,15 @@ main { ... }                                       // entry point — runs only 
 
 When reading or writing Oxigen code, these rules keep angle forms understandable:
 
+0. **Inside the brackets is always a type, and it is enforced.** Syntax is behavior, not convention: position only decides what is done with the type.
 1. **Declaration position = types.** After a variable name, `<...>` is always a type annotation.
 2. **Prefix position = construction.** At the start of an expression, `<...>` constructs or transforms a value.
-3. **Postfix position = effects.** After a completed expression, `<...>` applies recovery (with `guard`).
+3. **Postfix position = guarantees.** After a completed expression, `<guard>` guarantees the result is a value, not an error.
 4. **`<Error>` creates values, `<fail>` creates propagation.** Never confuse the two. `<Error>` is data, `<fail>` is control flow.
 5. **`<Error<tag>>` for categories.** Use tags for lightweight error grouping without custom types.
 6. **`<type<Error || Value>>` for expected failure.** When you know a call might fail and you want to handle both paths explicitly without the program halting.
-7. **`guard` for recovery.** When you have a fallback and want to keep the program running.
-8. **`<log>` for logging.** Use `<log>` to write timestamped messages to stderr with optional tags.
+7. **`guard` to guarantee a value.** When you have a fallback and the result must be a value, so the program keeps running.
+8. **`<log>` for logging.** Built in, no import. Writes timestamped messages to stdout, under an optional type or tag.
 9. **`option` + `<Error>` arm for structured recovery.** When multiple conditions or bodies inside an `option` might fail and you want one safety net.
 10. **`choose` does not have `<Error>`.** Wrap `choose` in `guard` or `option` if you need error recovery.
 11. **`main` for entry points.** Use `main` (keyword syntax, not an angle form) to mark code that should only run when the file is executed directly, not when imported as a module.
