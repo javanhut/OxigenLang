@@ -216,3 +216,60 @@ fn method_mismatch_names_the_method() {
         "return type mismatch in 'size': expected INTEGER, got FLOAT",
     );
 }
+
+// JIT fast paths for `CheckReturn`: an int/float result that is provably (in
+// a register) or observably (by its tag) of the declared type skips the
+// runtime helper. Each program runs well past the tier-up threshold so the
+// compiled code, not the interpreter, does the checking.
+
+#[test]
+fn recursive_int_result_after_branch_merge() {
+    assert_all(
+        "fun fib(n <int>) <int> {\n    option { n < 2 -> n, fib(n - 1) + fib(n - 2) }\n}\nfib(20)",
+        "6765",
+    );
+}
+
+#[test]
+fn recursive_mismatch_is_still_caught() {
+    assert_all_fail(
+        "fun fib(n <int>) <float> {\n    option { n < 2 -> n, fib(n - 1) + fib(n - 2) }\n}\nfib(20)",
+        "return type mismatch in 'fib': expected FLOAT, got INTEGER",
+    );
+}
+
+#[test]
+fn float_result_passes_and_int_union_accepts_both() {
+    assert_all(
+        "fun h(x <float>) <float> { x * 2.0 }\nfun u(x <int> || <float>) <int || float> { x }\nt <float> := 0.0\ni <int>\nrepeat when i < 300 {\n    t = h(1.0) + t\n    u(i)\n    u(1.5)\n    i++\n}\nt",
+        "600",
+    );
+}
+
+#[test]
+fn late_mismatch_after_warm_up_is_caught() {
+    assert_all_fail(
+        "fun s(x <int>) <int> {\n    option { x < 250 -> x, \"big\" }\n}\ni <int>\nrepeat when i < 300 {\n    s(i)\n    i++\n}",
+        "return type mismatch in 's': expected INTEGER, got STRING",
+    );
+}
+
+#[test]
+fn bool_is_not_accepted_as_int() {
+    assert_all_fail(
+        "fun b(x <int>) <int> { x < 3 }\ni <int>\nrepeat when i < 300 {\n    b(i)\n    i++\n}",
+        "return type mismatch in 'b': expected INTEGER, got BOOLEAN",
+    );
+}
+
+#[test]
+fn typed_closure_inlines_and_still_checks_other_arguments() {
+    assert_all(
+        "fun mk(n <int>) { fun(x <int>) <int> { n + x } }\nf := mk(3)\nt <int>\ni <int>\nrepeat when i < 300 {\n    t = f(t)\n    i++\n}\nt",
+        "900",
+    );
+    assert_all_fail(
+        "fun mk(n <int>) { fun(x <int> || <float>) <int> { n + x } }\nf := mk(3)\ni <int>\nrepeat when i < 300 {\n    f(i)\n    i++\n}\nf(1.5)",
+        "return type mismatch in anonymous function: expected INTEGER, got FLOAT",
+    );
+}

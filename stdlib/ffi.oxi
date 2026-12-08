@@ -1,16 +1,16 @@
-fun open(lib, decls = None) { __ffi_open(lib, decls) }
+fun open(lib, decls = None) <generic> { __ffi_open(lib, decls) }
 
 fun fn(lib, signature <str>) { __ffi_fn(lib, signature) }
 
-fun cstruct(name <str>, fields = None) { __ffi_struct(name, fields) }
+fun cstruct(name <str>, fields = None) <str> { __ffi_struct(name, fields) }
 
-fun callback(signature <str>, func) { __ffi_callback(signature, func) }
+fun callback(signature <str>, func) <int> { __ffi_callback(signature, func) }
 
-fun sym(lib, name <str>) { __ffi_sym(lib, name) }
+fun sym(lib, name <str>) <int> { __ffi_sym(lib, name) }
 
-fun alloc(size <int>) { __ffi_alloc(size) }
+fun alloc(size <int>) <int> { __ffi_alloc(size) }
 
-fun new(type <str>, value = None) {
+fun new(type <str>, value = None) <int> {
     p := __ffi_alloc(__ffi_sizeof(type))
     option {
         value != None -> {
@@ -22,12 +22,12 @@ fun new(type <str>, value = None) {
 
 fun free(ptr) { __ffi_free(ptr) }
 
-fun sizeof(type <str>) { __ffi_sizeof(type) }
+fun sizeof(type <str>) <int> { __ffi_sizeof(type) }
 
-fun read(ptr, type <str>, index = 0) { __ffi_read(ptr, type, index) }
+fun read(ptr, type <str>, index = 0) <generic> { __ffi_read(ptr, type, index) }
 
 fun write(ptr, type <str>, value, index = 0) { __ffi_write(ptr, type, value, index) }
 
-fun string(ptr, len = None) { __ffi_string(ptr, len) }
+fun string(ptr, len = None) <str || None> { __ffi_string(ptr, len) }
 
-fun cstring(s <str>) { __ffi_cstring(s) }
+fun cstring(s <str>) <int> { __ffi_cstring(s) }

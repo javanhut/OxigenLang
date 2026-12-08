@@ -1,11 +1,11 @@
-fun now() { __time_now() }
+fun now() <float> { __time_now() }
 
-fun now_ms() { __time_now_ms() }
+fun now_ms() <int> { __time_now_ms() }
 
 fun sleep(ms <int>) { __time_sleep(ms) }
 
-fun monotonic() { __time_monotonic() }
+fun monotonic() <int> { __time_monotonic() }
 
-fun elapsed_ms(start <int>, end <int>) { (end - start) / 1000000 }
+fun elapsed_ms(start <int>, end <int>) <int> { (end - start) / 1000000 }
 
-fun elapsed_s(start <int>, end <int>) { float((end - start)) / 1000000000.0 }
+fun elapsed_s(start <int>, end <int>) <float> { float((end - start)) / 1000000000.0 }

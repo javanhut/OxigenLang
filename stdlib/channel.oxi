@@ -1,13 +1,13 @@
-fun new() { __channel_new() }
+fun new() <int> { __channel_new() }
 
 fun send(ch <int>, value) { __channel_send(ch, value) }
 
-fun recv(ch <int>, timeout_ms = None) { __channel_recv(ch, timeout_ms) }
+fun recv(ch <int>, timeout_ms = None) <generic> { __channel_recv(ch, timeout_ms) }
 
-fun try_recv(ch <int>) { __channel_recv(ch, 0) }
+fun try_recv(ch <int>) <generic> { __channel_recv(ch, 0) }
 
 fun close(ch <int>) { __channel_close(ch) }
 
-fun len(ch <int>) { __channel_len(ch) }
+fun len(ch <int>) <int> { __channel_len(ch) }
 
-fun is_closed(ch <int>) { __channel_is_closed(ch) }
+fun is_closed(ch <int>) <bool> { __channel_is_closed(ch) }

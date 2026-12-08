@@ -4,13 +4,13 @@ struct Math {
 }
 
 Math includes {
-    fun add() { self.num_one + self.num_two }
+    fun add() <int> { self.num_one + self.num_two }
 
-    fun subtract() { self.num_one - self.num_two }
+    fun subtract() <int> { self.num_one - self.num_two }
 
-    fun multiply() { self.num_one * self.num_two }
+    fun multiply() <int> { self.num_one * self.num_two }
 
-    fun divide() { self.num_one / self.num_two }
+    fun divide() <int> { self.num_one / self.num_two }
 }
 
 m <Math> = Math(num_one=10, num_two=20)

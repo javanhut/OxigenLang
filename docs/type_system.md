@@ -274,7 +274,7 @@ Use `:=` when you need a variable that can hold any type.
 
 | Declaration     | Value Mutable | Type Locked | `=` allowed | `++`/`--` allowed |
 |-----------------|---------------|-------------|-------------|--------------------|
-| `x := 10`       | yes           | no          | no          | yes                |
+| `x := 10`       | yes           | no          | yes         | yes                |
 | `x <int> = 10`  | no            | yes         | no          | no                 |
 | `x <int> := 10` | yes           | yes         | yes         | yes                |
 | `x <int>`       | yes           | yes         | yes         | yes                |

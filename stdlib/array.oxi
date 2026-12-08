@@ -1,4 +1,4 @@
-fun map(arr <array>, f <generic>) {
+fun map(arr <array>, f <generic>) <array> {
     result <array>
     each item in arr {
         result = push(result, f(item))
@@ -6,7 +6,7 @@ fun map(arr <array>, f <generic>) {
     result
 }
 
-fun filter(arr <array>, f <generic>) {
+fun filter(arr <array>, f <generic>) <array> {
     result <array>
     each item in arr {
         option {
@@ -18,7 +18,7 @@ fun filter(arr <array>, f <generic>) {
     result
 }
 
-fun reduce(arr <array>, initial <generic>, f <generic>) {
+fun reduce(arr <array>, initial <generic>, f <generic>) <generic> {
     acc := initial
     each item in arr {
         acc := f(acc, item)
@@ -26,7 +26,7 @@ fun reduce(arr <array>, initial <generic>, f <generic>) {
     acc
 }
 
-fun reverse(arr <array>) {
+fun reverse(arr <array>) <array> {
     result <array>
     i <int> := len(arr) - 1
     repeat when i >= 0 {
@@ -36,7 +36,7 @@ fun reverse(arr <array>) {
     result
 }
 
-fun zip(a <array>, b <array>) {
+fun zip(a <array>, b <array>) <array> {
     result <array>
     i <int>
     size <int> := option {
@@ -54,7 +54,7 @@ fun zip(a <array>, b <array>) {
     result
 }
 
-fun flatten(arr <array>) {
+fun flatten(arr <array>) <array> {
     result <array>
     each item in arr {
         option {
@@ -71,7 +71,7 @@ fun flatten(arr <array>) {
     result
 }
 
-fun includes(arr <array>, val <generic>) {
+fun includes(arr <array>, val <generic>) <bool> {
     each item in arr {
         option {
             item == val -> {
@@ -82,9 +82,9 @@ fun includes(arr <array>, val <generic>) {
     False
 }
 
-fun sort(arr <array>) { __sort(arr) }
+fun sort(arr <array>) <array> { __sort(arr) }
 
-fun sum(arr <array>) {
+fun sum(arr <array>) <int || float> {
     total <generic> := 0
     each x in arr {
         total = total + x
@@ -92,7 +92,7 @@ fun sum(arr <array>) {
     total
 }
 
-fun product(arr <array>) {
+fun product(arr <array>) <int || float> {
     total <generic> := 1
     each x in arr {
         total = total * x
@@ -100,7 +100,7 @@ fun product(arr <array>) {
     total
 }
 
-fun min(arr <array>) {
+fun min(arr <array>) <generic || Error<empty>> {
     option {
         len(arr) == 0 -> {
             <Error<empty>>("min of empty array")
@@ -120,7 +120,7 @@ fun min(arr <array>) {
     }
 }
 
-fun max(arr <array>) {
+fun max(arr <array>) <generic || Error<empty>> {
     option {
         len(arr) == 0 -> {
             <Error<empty>>("max of empty array")
@@ -140,7 +140,7 @@ fun max(arr <array>) {
     }
 }
 
-fun any(arr <array>, pred <generic>) {
+fun any(arr <array>, pred <generic>) <bool> {
     found <bool> := False
     each x in arr {
         option {
@@ -153,7 +153,7 @@ fun any(arr <array>, pred <generic>) {
     found
 }
 
-fun all(arr <array>, pred <generic>) {
+fun all(arr <array>, pred <generic>) <bool> {
     ok <bool> := True
     each x in arr {
         option {
@@ -166,7 +166,7 @@ fun all(arr <array>, pred <generic>) {
     ok
 }
 
-fun count(arr <array>, pred <generic>) {
+fun count(arr <array>, pred <generic>) <int> {
     n <int>
     each x in arr {
         option {
@@ -178,7 +178,7 @@ fun count(arr <array>, pred <generic>) {
     n
 }
 
-fun find(arr <array>, pred <generic>) {
+fun find(arr <array>, pred <generic>) <generic || Error<not_found>> {
     matches <array> := filter(arr, pred)
     option {
         len(matches) == 0 -> {
@@ -190,7 +190,7 @@ fun find(arr <array>, pred <generic>) {
     }
 }
 
-fun find_index(arr <array>, pred <generic>) {
+fun find_index(arr <array>, pred <generic>) <int> {
     idx <int> := -1
     i <int>
     each x in arr {
@@ -205,7 +205,7 @@ fun find_index(arr <array>, pred <generic>) {
     idx
 }
 
-fun index_of(arr <array>, val <generic>) {
+fun index_of(arr <array>, val <generic>) <int> {
     idx <int> := -1
     i <int>
     each x in arr {
@@ -220,14 +220,14 @@ fun index_of(arr <array>, val <generic>) {
     idx
 }
 
-fun find_where(arr <array>, key <generic>, val <generic>) {
+fun find_where(arr <array>, key <generic>, val <generic>) <map || None> {
     each x in arr {
         give x when type(x) == "MAP" and has(x, key) and x[key] == val
     }
     None
 }
 
-fun index_where(arr <array>, key <generic>, val <generic>) {
+fun index_where(arr <array>, key <generic>, val <generic>) <int> {
     i <int>
     each x in arr {
         give i when type(x) == "MAP" and has(x, key) and x[key] == val
@@ -236,7 +236,7 @@ fun index_where(arr <array>, key <generic>, val <generic>) {
     -1
 }
 
-fun filter_where(arr <array>, key <generic>, val <generic>) {
+fun filter_where(arr <array>, key <generic>, val <generic>) <array> {
     result <array>
     each x in arr {
         result = push(result, x) when type(x) == "MAP" and has(x, key) and x[key] == val
@@ -244,7 +244,7 @@ fun filter_where(arr <array>, key <generic>, val <generic>) {
     result
 }
 
-fun remove_where(arr <array>, key <generic>, val <generic>) {
+fun remove_where(arr <array>, key <generic>, val <generic>) <array> {
     result <array>
     each x in arr {
         result = push(result, x) unless type(x) == "MAP" and has(x, key) and x[key] == val
@@ -252,7 +252,7 @@ fun remove_where(arr <array>, key <generic>, val <generic>) {
     result
 }
 
-fun unique(arr <array>) {
+fun unique(arr <array>) <array> {
     result <array>
     each x in arr {
         option {
@@ -264,7 +264,7 @@ fun unique(arr <array>) {
     result
 }
 
-fun enumerate(arr <array>) {
+fun enumerate(arr <array>) <array> {
     result <array>
     i <int>
     each x in arr {
@@ -274,13 +274,13 @@ fun enumerate(arr <array>) {
     result
 }
 
-fun slice(arr <array>, start <int>, end <int>) { arr[start:end] }
+fun slice(arr <array>, start <int>, end <int>) <array> { arr[start:end] }
 
-fun take(arr <array>, n <int>) { arr[0:n] }
+fun take(arr <array>, n <int>) <array> { arr[0:n] }
 
-fun drop(arr <array>, n <int>) { arr[n:] }
+fun drop(arr <array>, n <int>) <array> { arr[n:] }
 
-fun chunk(arr <array>, size <int>) {
+fun chunk(arr <array>, size <int>) <array> {
     result <array>
     i <int>
     repeat when i < len(arr) {
@@ -290,7 +290,7 @@ fun chunk(arr <array>, size <int>) {
     result
 }
 
-fun flat_map(arr <array>, f <generic>) {
+fun flat_map(arr <array>, f <generic>) <array> {
     result <array>
     each x in arr {
         each y in f(x) {
@@ -309,7 +309,7 @@ fun each_with_index(arr <array>, f <generic>) {
     None
 }
 
-fun group_by(arr <array>, key_fn <generic>) {
+fun group_by(arr <array>, key_fn <generic>) <map> {
     result <map>
     each x in arr {
         k <generic> := key_fn(x)
@@ -325,7 +325,7 @@ fun group_by(arr <array>, key_fn <generic>) {
     result
 }
 
-hide fun _min_index_by(arr <array>, key_fn <generic>) {
+hide fun _min_index_by(arr <array>, key_fn <generic>) <int> {
     best <int>
     i <int> := 1
     repeat when i < len(arr) {
@@ -339,7 +339,7 @@ hide fun _min_index_by(arr <array>, key_fn <generic>) {
     best
 }
 
-hide fun _remove_at(arr <array>, idx <int>) {
+hide fun _remove_at(arr <array>, idx <int>) <array> {
     result <array>
     i <int>
     each x in arr {
@@ -353,7 +353,7 @@ hide fun _remove_at(arr <array>, idx <int>) {
     result
 }
 
-fun sort_by(arr <array>, key_fn <generic>) {
+fun sort_by(arr <array>, key_fn <generic>) <array> {
     remaining <array> := arr
     result <array>
     repeat when len(remaining) != 0 {
@@ -364,6 +364,6 @@ fun sort_by(arr <array>, key_fn <generic>) {
     result
 }
 
-fun pmap(arr <array>, f <generic>) {
+fun pmap(arr <array>, f <generic>) <array> {
     map(map(arr, fun(x <generic>) { __spawn(f, x) }), fun(h <generic>) { __join_task(h) })
 }

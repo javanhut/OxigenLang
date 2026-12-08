@@ -1,21 +1,21 @@
-fun now() { __dt_now() }
+fun now() <int> { __dt_now() }
 
-fun format(ts <int>, fmt <str>) { __dt_format(ts, fmt) }
+fun format(ts <int>, fmt <str>) <str || Error> { __dt_format(ts, fmt) }
 
-fun parse(text <str>, fmt <str>) { __dt_parse(text, fmt) }
+fun parse(text <str>, fmt <str>) <int || Error> { __dt_parse(text, fmt) }
 
-fun year(ts <int>) { int(__dt_format(ts, "%Y")) }
+fun year(ts <int>) <int> { int(__dt_format(ts, "%Y")) }
 
-fun month(ts <int>) { int(__dt_format(ts, "%m")) }
+fun month(ts <int>) <int> { int(__dt_format(ts, "%m")) }
 
-fun day(ts <int>) { int(__dt_format(ts, "%d")) }
+fun day(ts <int>) <int> { int(__dt_format(ts, "%d")) }
 
-fun hour(ts <int>) { int(__dt_format(ts, "%H")) }
+fun hour(ts <int>) <int> { int(__dt_format(ts, "%H")) }
 
-fun minute(ts <int>) { int(__dt_format(ts, "%M")) }
+fun minute(ts <int>) <int> { int(__dt_format(ts, "%M")) }
 
-fun second(ts <int>) { int(__dt_format(ts, "%S")) }
+fun second(ts <int>) <int> { int(__dt_format(ts, "%S")) }
 
-fun weekday(ts <int>) { __dt_format(ts, "%A") }
+fun weekday(ts <int>) <str || Error> { __dt_format(ts, "%A") }
 
-fun iso8601(ts <int>) { __dt_format(ts, "%Y-%m-%dT%H:%M:%SZ") }
+fun iso8601(ts <int>) <str || Error> { __dt_format(ts, "%Y-%m-%dT%H:%M:%SZ") }

@@ -1,57 +1,57 @@
-fun exec(cmd <str>) { __exec(cmd) }
+fun exec(cmd <str>) <map> { __exec(cmd) }
 
-fun exec_argv(prog <str>, argv, stdin = None) { __exec_argv(prog, argv, stdin) }
+fun exec_argv(prog <str>, argv, stdin = None) <map> { __exec_argv(prog, argv, stdin) }
 
-fun spawn(prog <str>, argv = [], capture <bool> = False) { __spawn_process(prog, argv, capture) }
+fun spawn(prog <str>, argv = [], capture <bool> = False) <int> { __spawn_process(prog, argv, capture) }
 
 fun write_stdin(proc <int>, text <str>) { __process_write(proc, text) }
 
 fun close_stdin(proc <int>) { __process_close_stdin(proc) }
 
-fun read_output_line(proc <int>) { __process_read_line(proc) }
+fun read_output_line(proc <int>) <str || None> { __process_read_line(proc) }
 
-fun read_output(proc <int>) { __process_read_all(proc) }
+fun read_output(proc <int>) <str> { __process_read_all(proc) }
 
-fun wait(proc <int>, timeout_ms = None) { __process_wait(proc, timeout_ms) }
+fun wait(proc <int>, timeout_ms = None) <int || None> { __process_wait(proc, timeout_ms) }
 
 fun kill(proc <int>, signal <str> = "TERM") { __process_kill(proc, signal) }
 
-fun is_running(proc <int>) { __process_is_running(proc) }
+fun is_running(proc <int>) <bool> { __process_is_running(proc) }
 
-fun process_pid(proc <int>) { __process_pid(proc) }
+fun process_pid(proc <int>) <int> { __process_pid(proc) }
 
-fun signals(names) { __signals(names) }
+fun signals(names) <int> { __signals(names) }
 
-fun name() { __os_name() }
+fun name() <str> { __os_name() }
 
-fun arch() { __os_arch() }
+fun arch() <str> { __os_arch() }
 
-fun env_get(key <str>) { __env_get(key) }
+fun env_get(key <str>) <str || None> { __env_get(key) }
 
 fun env_set(key <str>, val <str>) { __env_set(key, val) }
 
-fun env_vars() { __env_vars() }
+fun env_vars() <map> { __env_vars() }
 
-fun cwd() { __cwd() }
+fun cwd() <str> { __cwd() }
 
-fun args() { __args }
+fun args() <array> { __args }
 
 fun chdir(path <str>) { __chdir(path) }
 
-fun list_dir(path <str>) { __list_dir(path) }
+fun list_dir(path <str>) <array || Error> { __list_dir(path) }
 
-fun walk_dir(path <str>) { __walk_dir(path) }
+fun walk_dir(path <str>) <array> { __walk_dir(path) }
 
-fun mkdir(path <str>) { __mkdir(path) }
+fun mkdir(path <str>) <None || Error> { __mkdir(path) }
 
-fun rmdir(path <str>) { __rmdir(path) }
+fun rmdir(path <str>) <None || Error> { __rmdir(path) }
 
-fun remove_file(path <str>) { __remove(path) }
+fun remove_file(path <str>) <None || Error> { __remove(path) }
 
-fun is_dir(path <str>) { __is_dir(path) }
+fun is_dir(path <str>) <bool> { __is_dir(path) }
 
-fun is_file(path <str>) { __is_file(path) }
+fun is_file(path <str>) <bool> { __is_file(path) }
 
 fun exit(code <int>) { __exit(code) }
 
-fun pid() { __pid() }
+fun pid() <int> { __pid() }

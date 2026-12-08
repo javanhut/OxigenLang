@@ -1,4 +1,4 @@
-fun abs(x <int> || <float>) {
+fun abs(x <int> || <float>) <int || float> {
     option {
         x >= 0 -> {
             x
@@ -9,7 +9,7 @@ fun abs(x <int> || <float>) {
     }
 }
 
-fun min(a <int> || <float>, b <int> || <float>) {
+fun min(a <int> || <float>, b <int> || <float>) <int || float> {
     option {
         a <= b -> {
             a
@@ -20,7 +20,7 @@ fun min(a <int> || <float>, b <int> || <float>) {
     }
 }
 
-fun max(a <int> || <float>, b <int> || <float>) {
+fun max(a <int> || <float>, b <int> || <float>) <int || float> {
     option {
         a >= b -> {
             a
@@ -31,7 +31,7 @@ fun max(a <int> || <float>, b <int> || <float>) {
     }
 }
 
-fun pow(base <int>, exp <int>) {
+fun pow(base <int>, exp <int>) <int> {
     result <int> := 1
     i <int>
     repeat when i < exp {
@@ -41,7 +41,7 @@ fun pow(base <int>, exp <int>) {
     result
 }
 
-fun clamp(x <int> || <float>, lo <int> || <float>, hi <int> || <float>) {
+fun clamp(x <int> || <float>, lo <int> || <float>, hi <int> || <float>) <int || float> {
     option {
         x < lo -> {
             lo
@@ -55,7 +55,7 @@ fun clamp(x <int> || <float>, lo <int> || <float>, hi <int> || <float>) {
     }
 }
 
-fun sign(x <int> || <float>) {
+fun sign(x <int> || <float>) <int> {
     option {
         x > 0 -> {
             1
@@ -69,43 +69,43 @@ fun sign(x <int> || <float>) {
     }
 }
 
-fun sqrt(x <int> || <float>) { __sqrt(x) }
+fun sqrt(x <int> || <float>) <float> { __sqrt(x) }
 
-fun floor(x <int> || <float>) { __floor(x) }
+fun floor(x <int> || <float>) <int> { __floor(x) }
 
-fun ceil(x <int> || <float>) { __ceil(x) }
+fun ceil(x <int> || <float>) <int> { __ceil(x) }
 
-fun round(x <int> || <float>) { __round(x) }
+fun round(x <int> || <float>) <int> { __round(x) }
 
-fun sin(x <int> || <float>) { __sin(x) }
+fun sin(x <int> || <float>) <float> { __sin(x) }
 
-fun cos(x <int> || <float>) { __cos(x) }
+fun cos(x <int> || <float>) <float> { __cos(x) }
 
-fun tan(x <int> || <float>) { __tan(x) }
+fun tan(x <int> || <float>) <float> { __tan(x) }
 
-fun asin(x <int> || <float>) { __asin(x) }
+fun asin(x <int> || <float>) <float> { __asin(x) }
 
-fun acos(x <int> || <float>) { __acos(x) }
+fun acos(x <int> || <float>) <float> { __acos(x) }
 
-fun atan(x <int> || <float>) { __atan(x) }
+fun atan(x <int> || <float>) <float> { __atan(x) }
 
-fun atan2(y <int> || <float>, x <int> || <float>) { __atan2(y, x) }
+fun atan2(y <int> || <float>, x <int> || <float>) <float> { __atan2(y, x) }
 
-fun exp(x <int> || <float>) { __exp(x) }
+fun exp(x <int> || <float>) <float> { __exp(x) }
 
-fun ln(x <int> || <float>) { __ln(x) }
+fun ln(x <int> || <float>) <float> { __ln(x) }
 
-fun log2(x <int> || <float>) { __log2(x) }
+fun log2(x <int> || <float>) <float> { __log2(x) }
 
-fun log10(x <int> || <float>) { __log10(x) }
+fun log10(x <int> || <float>) <float> { __log10(x) }
 
-fun powf(base <int> || <float>, exp <int> || <float>) { __powf(base, exp) }
+fun powf(base <int> || <float>, exp <int> || <float>) <float> { __powf(base, exp) }
 
 PI <float> = 3.141592653589793
 E <float> = 2.718281828459045
 TAU <float> = 6.283185307179586
 
-fun gcd(a <int>, b <int>) {
+fun gcd(a <int>, b <int>) <int> {
     x <int> := abs(a)
     y <int> := abs(b)
     repeat when y != 0 {
@@ -116,7 +116,7 @@ fun gcd(a <int>, b <int>) {
     x
 }
 
-fun lcm(a <int>, b <int>) {
+fun lcm(a <int>, b <int>) <int> {
     option {
         a == 0 -> {
             0
@@ -130,7 +130,7 @@ fun lcm(a <int>, b <int>) {
     }
 }
 
-fun factorial(n <int>) {
+fun factorial(n <int>) <int || Error<negative>> {
     result <int> := 1
     i <int> := 2
     repeat when i <= n {
@@ -147,11 +147,11 @@ fun factorial(n <int>) {
     }
 }
 
-fun is_even(n <int>) { n % 2 == 0 }
+fun is_even(n <int>) <bool> { n % 2 == 0 }
 
-fun is_odd(n <int>) { n % 2 != 0 }
+fun is_odd(n <int>) <bool> { n % 2 != 0 }
 
-fun trunc(x <int> || <float>) {
+fun trunc(x <int> || <float>) <int> {
     option {
         x < 0 -> {
             ceil(x)
@@ -162,21 +162,21 @@ fun trunc(x <int> || <float>) {
     }
 }
 
-fun hypot(a <int> || <float>, b <int> || <float>) { sqrt(a * a + b * b) }
+fun hypot(a <int> || <float>, b <int> || <float>) <float> { sqrt(a * a + b * b) }
 
-fun fmod(a <int> || <float>, b <int> || <float>) { a - trunc(a / b) * b }
+fun fmod(a <int> || <float>, b <int> || <float>) <int || float> { a - trunc(a / b) * b }
 
-fun degrees(rad <int> || <float>) { rad * 180.0 / PI }
+fun degrees(rad <int> || <float>) <float> { rad * 180.0 / PI }
 
-fun radians(deg <int> || <float>) { deg * PI / 180.0 }
+fun radians(deg <int> || <float>) <float> { deg * PI / 180.0 }
 
-fun dot(a, b) { __vec_dot(a, b) }
+fun dot(a, b) <float> { __vec_dot(a, b) }
 
 fun cross(a, b) { __vec_cross(a, b) }
 
-fun length(v) { __vec_length(v) }
+fun length(v) <float> { __vec_length(v) }
 
-fun distance(a, b) { __vec_distance(a, b) }
+fun distance(a, b) <float> { __vec_distance(a, b) }
 
 fun normalize(v) { __vec_normalize(v) }
 

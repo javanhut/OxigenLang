@@ -2,13 +2,13 @@ introduce api
 introduce json
 introduce strings
 
-users <map> = {"1": "ada", "42": "grace"}
+lock users <map> = {"1": "ada", "42": "grace"}
 
-fun index(req <map>) {
+fun index(req <map>) <map> {
     {"service": "oxigen api", "routes": ["/", "/users/:id", "/echo"]}
 }
 
-fun show_user(req <map>) {
+fun show_user(req <map>) <map || api.Res> {
     id <str> := req.params["id"]
     option {
         has(users, id) -> {
@@ -20,7 +20,7 @@ fun show_user(req <map>) {
     }
 }
 
-fun echo(req <map>) {
+fun echo(req <map>) <map> {
     {"you_sent": api.body_json(req), "bytes": strings.byte_len(req.body)}
 }
 

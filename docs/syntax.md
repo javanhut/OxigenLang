@@ -57,7 +57,7 @@ println("hi") unless condition                   // postfix unless guard
 println("hi") unless condition then println()    // postfix unless with alternative
 expr guard err -> fallback                       // recover from an error value
 expr <guard>(fallback)                           // preferred angle-effect recovery
-<log>("message")                                 // log to stderr with timestamp
+<log>("message")                                 // log to stdout with timestamp
 <log<tag>>("message")                            // log with tag: [TAG] message
 <fail>("message")                                // preferred angle-effect failure
 fail "message"                                   // produce a runtime error
@@ -134,7 +134,7 @@ num <int> := "10"                                  // typed walrus conversion
 <Value>("ok")                                      // construct an explicit success wrapper
 <type<Error || Value>>(read_file("config"))        // normalize into expected-result space
 read_file("config") <guard>("")                    // recover from runtime error
-<log<Error>>("read failed")                        // log with Error tag to stderr
+<log<Error>>("read failed")                        // log with Error tag to stdout
 <fail>("missing config")                           // propagate a runtime error
 main { ... }                                      // entry point (skipped when imported)
 ```

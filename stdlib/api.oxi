@@ -34,42 +34,42 @@ struct App {
 default_header_timeout <int> = 10000
 default_body_timeout <int> = 60000
 
-fun setting(cfg <map>, key <str>, fallback <generic>) {
+fun setting(cfg <map>, key <str>, fallback <generic>) <generic> {
     v := cfg[key]
     give fallback when v == None
     v
 }
 
-fun app(cfg <map>) { App(cfg["server"], {}, [], cfg["keep_alive"], cfg["idle_timeout"], setting(cfg, "header_timeout", default_header_timeout), setting(cfg, "body_timeout", default_body_timeout)) }
+fun app(cfg <map>) <App> { App(cfg["server"], {}, [], cfg["keep_alive"], cfg["idle_timeout"], setting(cfg, "header_timeout", default_header_timeout), setting(cfg, "body_timeout", default_body_timeout)) }
 
-fun json(data <generic>, status <int> = 200) { Res(status, {"Content-Type": "application/json"}, __json_stringify(data)) }
+fun json(data <generic>, status <int> = 200) <Res> { Res(status, {"Content-Type": "application/json"}, __json_stringify(data)) }
 
-fun text(body <str>, status <int> = 200) { Res(status, {"Content-Type": "text/plain; charset=utf-8"}, body) }
+fun text(body <str>, status <int> = 200) <Res> { Res(status, {"Content-Type": "text/plain; charset=utf-8"}, body) }
 
-fun html(body <str>, status <int> = 200) { Res(status, {"Content-Type": "text/html; charset=utf-8"}, body) }
+fun html(body <str>, status <int> = 200) <Res> { Res(status, {"Content-Type": "text/html; charset=utf-8"}, body) }
 
-fun redirect(location <str>, status <int> = 302) { Res(status, {"Location": location}, "") }
+fun redirect(location <str>, status <int> = 302) <Res> { Res(status, {"Location": location}, "") }
 
-fun respond(status <int>, body <str>, headers <map> = {}) { Res(status, headers, body) }
+fun respond(status <int>, body <str>, headers <map> = {}) <Res> { Res(status, headers, body) }
 
-fun fail_with(status <int>, message <str>) { json({"error": message}, status) }
+fun fail_with(status <int>, message <str>) <Res> { json({"error": message}, status) }
 
-fun content_type(p <str>) {
+fun content_type(p <str>) <str> {
     e <str> := __lower(path.ext(p))
-    types <map> := {"html": "text/html; charset=utf-8", "htm": "text/html; charset=utf-8", "css": "text/css; charset=utf-8", "js": "text/javascript; charset=utf-8", "mjs": "text/javascript; charset=utf-8", "json": "application/json", "svg": "image/svg+xml", "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp", "ico": "image/x-icon", "woff2": "font/woff2", "woff": "font/woff", "txt": "text/plain; charset=utf-8", "xml": "application/xml", "pdf": "application/pdf"}
+    lock types <map> = {"html": "text/html; charset=utf-8", "htm": "text/html; charset=utf-8", "css": "text/css; charset=utf-8", "js": "text/javascript; charset=utf-8", "mjs": "text/javascript; charset=utf-8", "json": "application/json", "svg": "image/svg+xml", "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp", "ico": "image/x-icon", "woff2": "font/woff2", "woff": "font/woff", "txt": "text/plain; charset=utf-8", "xml": "application/xml", "pdf": "application/pdf"}
     found <generic> := types[e]
     give found unless found == None
     "application/octet-stream"
 }
 
-fun file(p <str>, status <int> = 200) {
+fun file(p <str>, status <int> = 200) <Res || FileRes> {
     give fail_with(404, "not found") unless __is_file(p)
     size := __file_size(p)
     give fail_with(404, "not found") when is_error(size)
     FileRes(status, {"Content-Type": content_type(p)}, p, size)
 }
 
-fun static_dir(req <map>, root <str>) {
+fun static_dir(req <map>, root <str>) <Res || FileRes> {
     rel <str> := req["path"]
     rel = rel + "index.html" when __ends_with(rel, "/")
     rel = __strip_left(rel, "/")
@@ -78,11 +78,11 @@ fun static_dir(req <map>, root <str>) {
     file(target)
 }
 
-fun body_json(req <map>) { __json_parse(req["body"]) }
+fun body_json(req <map>) <generic> { __json_parse(req["body"]) }
 
-fun form(req <map>) { parse_query(req["body"]) }
+fun form(req <map>) <map> { parse_query(req["body"]) }
 
-fun decode(s <str>) {
+fun decode(s <str>) <str> {
     decoded := __url_decode(s)
     option {
         is_error(decoded) -> {
@@ -94,7 +94,7 @@ fun decode(s <str>) {
     }
 }
 
-fun parse_query(s <str>) {
+fun parse_query(s <str>) <map> {
     out <map> := {}
     each pair in __split(s, "&") {
         option {
@@ -114,7 +114,7 @@ fun parse_query(s <str>) {
     out
 }
 
-fun compile_path(path <str>) {
+fun compile_path(path <str>) <array> {
     out <array> := []
     each seg in __split(path, "/") {
         out = push(out, (__starts_with(seg, ":"), __strip(seg, ":")))
@@ -123,7 +123,7 @@ fun compile_path(path <str>) {
 }
 
 App includes {
-    fun route(method <str>, path <str>, handler <generic>) {
+    fun route(method <str>, path <str>, handler <generic>) <App> {
         option {
             __contains_str(path, "/:") or __ends_with(path, "/*") -> {
                 self.dynamic = push(self.dynamic, (method, compile_path(path), handler))
@@ -135,15 +135,15 @@ App includes {
         self
     }
 
-    fun get(path <str>, handler <generic>) { self.route("GET", path, handler) }
+    fun get(path <str>, handler <generic>) <App> { self.route("GET", path, handler) }
 
-    fun post(path <str>, handler <generic>) { self.route("POST", path, handler) }
+    fun post(path <str>, handler <generic>) <App> { self.route("POST", path, handler) }
 
-    fun put(path <str>, handler <generic>) { self.route("PUT", path, handler) }
+    fun put(path <str>, handler <generic>) <App> { self.route("PUT", path, handler) }
 
-    fun patch(path <str>, handler <generic>) { self.route("PATCH", path, handler) }
+    fun patch(path <str>, handler <generic>) <App> { self.route("PATCH", path, handler) }
 
-    fun delete(path <str>, handler <generic>) { self.route("DELETE", path, handler) }
+    fun delete(path <str>, handler <generic>) <App> { self.route("DELETE", path, handler) }
 
     fun listen() {
         failures <int> := 0
@@ -188,7 +188,7 @@ App includes {
         }
     }
 
-    fun dispatch(req <map>) {
+    fun dispatch(req <map>) <Res || FileRes> {
         key := req["method"] + " " + req["path"]
         handler, params := option {
             has(self.routes, key) -> {
@@ -219,7 +219,7 @@ App includes {
     }
 }
 
-fun match_segments(segments <array>, segs <array>) {
+fun match_segments(segments <array>, segs <array>) <map || None> {
     count := len(segs)
     fixed := len(segments)
     last_param, last_name := segments[fixed - 1]
@@ -257,7 +257,7 @@ fun match_segments(segments <array>, segs <array>) {
     params
 }
 
-fun match_dynamic(dynamic <array>, method <str>, segs <array>) {
+fun match_dynamic(dynamic <array>, method <str>, segs <array>) <tuple> {
     each entry in dynamic {
         route_method, segments, handler := entry
         option {
@@ -270,7 +270,7 @@ fun match_dynamic(dynamic <array>, method <str>, segs <array>) {
     (None, {})
 }
 
-fun allowed_methods(routes <map>, dynamic <array>, path <str>) {
+fun allowed_methods(routes <map>, dynamic <array>, path <str>) <array> {
     segs := __split(path, "/")
     out <array> := []
     each key in keys(routes) {
@@ -284,7 +284,7 @@ fun allowed_methods(routes <map>, dynamic <array>, path <str>) {
     out
 }
 
-fun miss(routes <map>, dynamic <array>, path <str>) {
+fun miss(routes <map>, dynamic <array>, path <str>) <Res> {
     allowed := allowed_methods(routes, dynamic, path)
     option {
         len(allowed) == 0 -> {
@@ -296,7 +296,7 @@ fun miss(routes <map>, dynamic <array>, path <str>) {
     }
 }
 
-fun to_res(v <generic>) {
+fun to_res(v <generic>) <Res || FileRes> {
     option {
         type(v) == "Res" or type(v) == "FileRes" -> {
             v
@@ -310,9 +310,9 @@ fun to_res(v <generic>) {
     }
 }
 
-fun elapsed_ms(started <int>) { (__time_monotonic() - started) / 1000000 }
+fun elapsed_ms(started <int>) <int> { (__time_monotonic() - started) / 1000000 }
 
-fun read_request(conn <int>, header_ms <int> = default_header_timeout, body_ms <int> = default_body_timeout) {
+fun read_request(conn <int>, header_ms <int> = default_header_timeout, body_ms <int> = default_body_timeout) <map || Res || None> {
     started <int> := __time_monotonic()
     buf <str> := net.receive(conn, read_size)
     repeat when buf != "" and not __contains_str(buf, "\r\n\r\n") and __byte_len(buf) <= head_limit {
@@ -379,7 +379,7 @@ fun read_request(conn <int>, header_ms <int> = default_header_timeout, body_ms <
     {"method": request_line[0], "version": request_line[2], "path": path, "params": {}, "query": query, "headers": headers, "body": body}
 }
 
-fun content_length(headers <map>) {
+fun content_length(headers <map>) <Error || Value> {
     option {
         has(headers, "content-length") -> {
             raw := __trim(headers["content-length"])
@@ -392,7 +392,7 @@ fun content_length(headers <map>) {
     }
 }
 
-fun read_body(conn <int>, so_far <str>, length <int>, body_ms <int> = default_body_timeout) {
+fun read_body(conn <int>, so_far <str>, length <int>, body_ms <int> = default_body_timeout) <str || Res> {
     have <int> := __byte_len(so_far)
     option {
         have >= length -> {
@@ -419,7 +419,7 @@ fun read_body(conn <int>, so_far <str>, length <int>, body_ms <int> = default_bo
     __join(chunks, "")
 }
 
-fun wants_keep_alive(req <map>) {
+fun wants_keep_alive(req <map>) <bool> {
     connection := option {
         has(req["headers"], "connection") -> {
             __lower(req["headers"]["connection"])
@@ -441,9 +441,9 @@ fun wants_keep_alive(req <map>) {
     }
 }
 
-fun header_safe(text <generic>) { __replace(__replace(__replace("{text}", "\r", " "), "\n", " "), "\0", " ") }
+fun header_safe(text <generic>) <str> { __replace(__replace(__replace("{text}", "\r", " "), "\n", " "), "\0", " ") }
 
-fun render_head(status <int>, headers <map>, length <int>, live <bool>) {
+fun render_head(status <int>, headers <map>, length <int>, live <bool>) <str> {
     out <array> := ["HTTP/1.1 {status} {reason(status)}\r\n"]
     each name, value in headers {
         out = push(out, "{header_safe(name)}: {header_safe(value)}\r\n")
@@ -461,7 +461,7 @@ fun render_head(status <int>, headers <map>, length <int>, live <bool>) {
     __join(out, "")
 }
 
-fun render(res <Res>, live <bool>) { render_head(res.status, res.headers, __byte_len(res.body), live) + res.body }
+fun render(res <Res>, live <bool>) <str> { render_head(res.status, res.headers, __byte_len(res.body), live) + res.body }
 
 fun send_res(conn <int>, res <generic>, live <bool>) {
     option {
@@ -475,7 +475,7 @@ fun send_res(conn <int>, res <generic>, live <bool>) {
     }
 }
 
-fun reason(status <int>) {
+fun reason(status <int>) <str> {
     option {
         status == 200 -> {
             "OK"

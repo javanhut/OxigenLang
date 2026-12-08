@@ -1598,11 +1598,21 @@ fn compute_lean_entry_eligible(
 
 /// Whether a `CheckReturn` whose type-name constant is at `idx` accepts an int.
 fn check_return_accepts_int(chunk: &crate::compiler::opcode::Chunk, idx: u16) -> bool {
+    check_return_accepts(chunk, idx, "INTEGER")
+}
+
+/// Whether a `CheckReturn` whose type-name constant is at `idx` accepts every
+/// value of runtime type `type_name` (`"INTEGER"`, `"FLOAT"`, ...).
+pub(crate) fn check_return_accepts(
+    chunk: &crate::compiler::opcode::Chunk,
+    idx: u16,
+    type_name: &str,
+) -> bool {
     chunk
         .constants
         .get(idx as usize)
         .and_then(|v| v.as_string())
-        .is_some_and(|s| s.split(" || ").any(|t| t == "INTEGER" || t == "GENERIC"))
+        .is_some_and(|s| s.split(" || ").any(|t| t == type_name || t == "GENERIC"))
 }
 
 /// What a lean entry's raw `i64` stands for at one stack position.

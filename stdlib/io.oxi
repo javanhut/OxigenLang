@@ -1,17 +1,17 @@
-fun read_file(path <str>) { __read_file(path) }
+fun read_file(path <str>) <str || Error> { __read_file(path) }
 
-fun write_file(path <str>, content <str>) { __write_file(path, content) }
+fun write_file(path <str>, content <str>) <None || Error> { __write_file(path, content) }
 
-fun append_file(path <str>, content <str>) { __append_file(path, content) }
+fun append_file(path <str>, content <str>) <None || Error> { __append_file(path, content) }
 
-fun read_bytes(path <str>) { __read_bytes(path) }
+fun read_bytes(path <str>) <array || Error> { __read_bytes(path) }
 
-fun write_bytes(path <str>, data) { __write_bytes(path, data) }
+fun write_bytes(path <str>, data) <None || Error> { __write_bytes(path, data) }
 
-fun file_exists(path <str>) { __file_exists(path) }
+fun file_exists(path <str>) <bool> { __file_exists(path) }
 
-fun file_size(path <str>) { __file_size(path) }
+fun file_size(path <str>) <int || Error> { __file_size(path) }
 
-fun input(prompt <str>) { __input(prompt) }
+fun input(prompt <str>) <str> { __input(prompt) }
 
-fun read_line() { __read_line() }
+fun read_line() <str> { __read_line() }

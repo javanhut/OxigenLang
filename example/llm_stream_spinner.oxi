@@ -6,7 +6,7 @@ introduce ansi
 main {
     payload := json.stringify({"model": "llama3", "prompt": "Say hello in five words."})
     s := net.stream_post("http://localhost:11434/api/generate", payload)
-    frames := ["|", "/", "-", "\\"]
+    lock frames = ["|", "/", "-", "\\"]
     text <str> := ""
     fidx := 0
     done := False

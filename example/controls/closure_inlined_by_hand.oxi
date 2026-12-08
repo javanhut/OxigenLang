@@ -1,4 +1,4 @@
-fun run(n <int>) {
+fun run(n <int>) <int> {
     x <int> := 5
     total <int> := 0
     i <int> := 0

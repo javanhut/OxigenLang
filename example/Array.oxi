@@ -7,7 +7,7 @@ Array includes {
         self.data = push(self.data, value)
     }
 
-    fun pop() {
+    fun pop() <generic> {
         temp <array>
         pos <int>
         repeat when pos < len(self.data) - 1 {

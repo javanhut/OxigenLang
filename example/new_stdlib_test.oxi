@@ -40,7 +40,7 @@ introduce os
 }
 
 <test>("json array roundtrip") {
-    arr <array> := [1, 2, 3, "hello", True, None]
+    lock arr <array> = [1, 2, 3, "hello", True, None]
     io.write_file("/tmp/oxigen_test.json", json.stringify(arr))
     read_back <array> := json.parse(io.read_file("/tmp/oxigen_test.json"))
     expect(read_back[0]).eq(1)

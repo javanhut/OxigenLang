@@ -1,6 +1,6 @@
 introduce array
 
-fun count_primes(limit <int>) {
+fun count_primes(limit <int>) <int> {
     count <int> := 0
     n <int> := 2
     repeat when n < limit {
@@ -24,7 +24,7 @@ fun count_primes(limit <int>) {
     count
 }
 
-chunks := [
+lock chunks = [
     40000,
     40000,
     40000,
