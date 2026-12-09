@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
+pub use crate::vm::array::ArrayStore;
 pub use crate::vm::oxstr::OxStr;
 
 /// Built-in function signature for the VM.
@@ -428,7 +429,7 @@ pub(crate) fn drop_values(mut pending: Vec<Value>) {
         match value {
             Value::Array(rc) => {
                 if let Ok(cell) = Rc::try_unwrap(rc) {
-                    pending.append(&mut cell.into_inner().0);
+                    cell.into_inner().drain_into(&mut pending);
                 }
             }
             Value::Tuple(rc) => {
@@ -481,7 +482,7 @@ pub enum Value {
     None,
 
     String(OxStr),
-    Array(Rc<RefCell<ValueVec>>),
+    Array(Rc<RefCell<ArrayStore>>),
     Tuple(Rc<ValueVec>),
     Map(Rc<RefCell<crate::vm::collections::OxMap>>),
     Set(Rc<RefCell<crate::vm::collections::OxSet>>),
@@ -550,7 +551,7 @@ pub enum ValueRepr<'a> {
     Uint(u64),
     None,
     String(&'a OxStr),
-    Array(&'a Rc<RefCell<ValueVec>>),
+    Array(&'a Rc<RefCell<ArrayStore>>),
     Tuple(&'a Rc<ValueVec>),
     Map(&'a Rc<RefCell<crate::vm::collections::OxMap>>),
     Set(&'a Rc<RefCell<crate::vm::collections::OxSet>>),
@@ -1189,7 +1190,7 @@ impl Value {
     /// or not lockable.
     pub fn is_locked(&self) -> bool {
         match self {
-            Value::Array(a) => a.borrow().1.is_set(),
+            Value::Array(a) => a.borrow().is_locked(),
             Value::Map(m) => m.borrow().is_locked(),
             Value::Set(s) => s.borrow().is_locked(),
             Value::StructInstance(inst) => inst.locked.get(),
@@ -1202,7 +1203,7 @@ impl Value {
     /// rebuilt locked already.
     pub fn mark_locked(&self) {
         match self {
-            Value::Array(a) => a.borrow_mut().1.set(),
+            Value::Array(a) => a.borrow_mut().lock(),
             Value::Map(m) => m.borrow_mut().lock(),
             Value::Set(s) => s.borrow_mut().lock(),
             Value::StructInstance(inst) => inst.locked.set(true),
@@ -1223,7 +1224,7 @@ impl Value {
     }
 
     #[inline]
-    pub fn as_array(&self) -> Option<&Rc<RefCell<ValueVec>>> {
+    pub fn as_array(&self) -> Option<&Rc<RefCell<ArrayStore>>> {
         if let Value::Array(a) = self {
             Some(a)
         } else {

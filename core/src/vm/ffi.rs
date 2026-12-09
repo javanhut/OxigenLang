@@ -357,7 +357,7 @@ mod imp {
                             }
                         }
                     }
-                    ValueRepr::Array(a) => write_fields(def, &a.borrow(), dst, temps)?,
+                    ValueRepr::Array(a) => write_fields(def, &a.borrow().to_vec(), dst, temps)?,
                     ValueRepr::Tuple(t) => write_fields(def, t, dst, temps)?,
                     _ => {
                         return Err(format!(
@@ -377,7 +377,7 @@ mod imp {
                                 );
                             };
                             let items: Vec<Value> = match v.repr() {
-                                ValueRepr::Array(a) => a.borrow().iter().cloned().collect(),
+                                ValueRepr::Array(a) => a.borrow().to_vec(),
                                 _ => vec![v.clone()],
                             };
                             let mut buf = zeroed(elem.size() * items.len().max(1));
@@ -568,8 +568,11 @@ mod imp {
             let base = wb.buf.as_ptr() as *const u8;
             match wb.target.repr() {
                 ValueRepr::Array(a) => {
-                    for (i, slot) in a.borrow_mut().iter_mut().enumerate() {
-                        *slot = unsafe { read_value(&wb.elem, base.add(i * wb.elem.size())) };
+                    let mut a = a.borrow_mut();
+                    for i in 0..a.len() {
+                        a.set(i, unsafe {
+                            read_value(&wb.elem, base.add(i * wb.elem.size()))
+                        });
                     }
                 }
                 ValueRepr::Map(m) => {
@@ -876,7 +879,8 @@ mod imp {
                 let (name, body) = match args.get(1).map(|v| v.repr()) {
                     Some(ValueRepr::String(f)) => (first.trim().to_string(), f.to_string()),
                     Some(ValueRepr::Array(a)) => {
-                        let fields: Option<Vec<String>> = a.borrow().iter().map(str_of).collect();
+                        let fields: Option<Vec<String>> =
+                            a.borrow().iter().map(|v| str_of(&v)).collect();
                         (
                             first.trim().to_string(),
                             fields.ok_or("fields must be strings")?.join(";"),

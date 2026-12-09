@@ -90,7 +90,7 @@ fn detach_unlocked(v: &Value, vm: Option<&VM>) -> Result<Sendable, String> {
         ValueRepr::Boolean(b) => Ok(Sendable::Bool(b)),
         ValueRepr::Uint(u) => Ok(Sendable::Uint(u)),
         ValueRepr::String(s) => Ok(Sendable::Str(s.to_string())),
-        ValueRepr::Array(a) => Ok(Sendable::Arr(each(&mut a.borrow().iter())?)),
+        ValueRepr::Array(a) => Ok(Sendable::Arr(each(&mut a.borrow().to_vec().iter())?)),
         ValueRepr::Tuple(t) => Ok(Sendable::Tuple(each(&mut t.iter())?)),
         ValueRepr::Map(m) => Ok(Sendable::Map(
             m.borrow()

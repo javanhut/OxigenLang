@@ -1,3 +1,4 @@
+pub mod array;
 pub mod builtins;
 pub mod capabilities;
 pub mod collections;
@@ -4803,7 +4804,7 @@ impl VM {
             _ => return Err(self.runtime_error("index must be integer")),
         };
         Ok(match iterable.repr() {
-            ValueRepr::Array(a) => a.borrow().get(idx).cloned().unwrap_or(Value::None),
+            ValueRepr::Array(a) => a.borrow().get(idx).unwrap_or(Value::None),
             ValueRepr::String(s) => s
                 .char_at(idx)
                 .map(|c| Value::String(OxStr::from_char(c)))
@@ -4859,7 +4860,7 @@ impl VM {
             (Value::Array(arr), Value::Integer(i)) => {
                 let borrowed = arr.borrow();
                 let idx = self.sequence_index(*i, borrowed.len(), "ARRAY")?;
-                Ok(borrowed[idx].clone())
+                Ok(borrowed.get(idx).unwrap_or(Value::None))
             }
             (Value::String(s), Value::Integer(i)) => {
                 let idx = self.sequence_index(*i, s.char_len(), "STRING")?;
@@ -4937,7 +4938,7 @@ impl VM {
             (Value::Array(arr), Value::Integer(i)) => {
                 let mut borrowed = arr.borrow_mut();
                 let idx = self.sequence_index(*i, borrowed.len(), "ARRAY")?;
-                borrowed[idx] = value;
+                borrowed.set(idx, value);
                 Ok(())
             }
             (Value::Map(m), _) => {
@@ -4980,12 +4981,12 @@ impl VM {
                 let len = borrowed.len();
                 let s = self.slice_bound(start, 0, len)?;
                 let e = self.slice_bound(end, len, len)?;
-                let sliced: Vec<Value> = if s <= e {
-                    borrowed[s..e].to_vec()
+                let sliced = if s <= e {
+                    borrowed.slice(s, e)
                 } else {
-                    Vec::new()
+                    ArrayStore::new()
                 };
-                Ok(Value::Array(Rc::new(RefCell::new(sliced.into()))))
+                Ok(Value::Array(Rc::new(RefCell::new(sliced))))
             }
             ValueRepr::String(s) => {
                 let len = s.char_len();
@@ -5497,12 +5498,12 @@ fn lock_rec(value: &Value, seen: &mut HashMap<usize, Value>) -> Value {
             if let Some(done) = seen.get(&key) {
                 return done.clone();
             }
-            let copy = Rc::new(RefCell::new(ValueVec::default()));
+            let copy = Rc::new(RefCell::new(ArrayStore::new()));
             seen.insert(key, Value::Array(Rc::clone(&copy)));
-            let items: Vec<Value> = arr.borrow().iter().map(|v| lock_rec(v, seen)).collect();
+            let items: Vec<Value> = arr.borrow().iter().map(|v| lock_rec(&v, seen)).collect();
             let mut locked = copy.borrow_mut();
-            locked.0 = items;
-            locked.1.set();
+            *locked = ArrayStore::from_values(items);
+            locked.lock();
             drop(locked);
             Value::Array(copy)
         }

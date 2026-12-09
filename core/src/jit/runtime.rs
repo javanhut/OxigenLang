@@ -241,7 +241,7 @@ pub unsafe extern "C" fn jit_op_index_fast_array_int(vm: *mut VM) -> u32 {
         if let Some(idx) = idx
             && (0..len).contains(&idx)
         {
-            let value = borrowed[idx as usize].clone();
+            let value = borrowed.get(idx as usize).unwrap_or(Value::None);
             drop(borrowed);
             vm.push(value);
             vm.jit.record_array_index_fast_hit();
@@ -397,7 +397,7 @@ pub unsafe extern "C" fn jit_iter_next(
         && let Value::Array(items) = iterable
         && let Ok(i) = usize::try_from(index)
     {
-        Ok(items.borrow().get(i).cloned().map(|v| (None, v)))
+        Ok(items.borrow().get(i).map(|v| (None, v)))
     } else {
         let position = Value::Integer(index);
         match vm.iter_len(iterable) {
@@ -556,10 +556,9 @@ pub unsafe extern "C" fn jit_local_add_array_mod_index(
             } else {
                 indexed as usize
             };
-            match borrowed.get(idx) {
-                Some(Value::Integer(value)) => Some(Value::Integer(total.wrapping_add(*value))),
-                Some(_) | None => None,
-            }
+            borrowed
+                .get_int(idx)
+                .map(|value| Value::Integer(total.wrapping_add(value)))
         }
         _ => None,
     };

@@ -613,7 +613,7 @@ fn builtin_first(args: &[Value]) -> Value {
         return Value::Error(rc_str("first() takes exactly 1 argument"));
     }
     match args[0].repr() {
-        ValueRepr::Array(arr) => arr.borrow().first().cloned().unwrap_or(Value::None),
+        ValueRepr::Array(arr) => arr.borrow().first().unwrap_or(Value::None),
         _ => Value::Error(rc_str("first() requires an array")),
     }
 }
@@ -623,7 +623,7 @@ fn builtin_last(args: &[Value]) -> Value {
         return Value::Error(rc_str("last() takes exactly 1 argument"));
     }
     match args[0].repr() {
-        ValueRepr::Array(arr) => arr.borrow().last().cloned().unwrap_or(Value::None),
+        ValueRepr::Array(arr) => arr.borrow().last().unwrap_or(Value::None),
         _ => Value::Error(rc_str("last() requires an array")),
     }
 }
@@ -638,7 +638,7 @@ fn builtin_rest(args: &[Value]) -> Value {
             if borrowed.is_empty() {
                 Value::Array(Rc::new(RefCell::new(Vec::new().into())))
             } else {
-                Value::Array(Rc::new(RefCell::new(borrowed[1..].to_vec().into())))
+                Value::Array(Rc::new(RefCell::new(borrowed.slice(1, borrowed.len()))))
             }
         }
         _ => Value::Error(rc_str("rest() requires an array")),
@@ -931,7 +931,7 @@ fn builtin_remove(args: &[Value]) -> Value {
             args[0].clone()
         }
         ValueRepr::Array(arr) => {
-            let pos = arr.borrow().iter().position(|e| e == &args[1]);
+            let pos = arr.borrow().position(&args[1]);
             if let Some(p) = pos {
                 let removed = arr.borrow_mut().remove(p);
                 drop(removed);
@@ -952,7 +952,7 @@ fn builtin_has(args: &[Value]) -> Value {
     match args[0].repr() {
         ValueRepr::Map(m) => Value::Boolean(m.borrow().contains_key(&args[1])),
         ValueRepr::Set(s) => Value::Boolean(s.borrow().contains(&args[1])),
-        ValueRepr::Array(a) => Value::Boolean(a.borrow().iter().any(|e| e == &args[1])),
+        ValueRepr::Array(a) => Value::Boolean(a.borrow().position(&args[1]).is_some()),
         ValueRepr::Tuple(t) => Value::Boolean(t.iter().any(|e| e == &args[1])),
         ValueRepr::String(s) => match args[1].repr() {
             ValueRepr::String(sub) => Value::Boolean(s.contains(sub.as_str())),
@@ -2857,7 +2857,7 @@ fn value_to_json_inner(val: &Value, open: &mut Vec<*const ()>) -> Result<String,
             let items: Result<Vec<String>, String> = arr
                 .borrow()
                 .iter()
-                .map(|v| value_to_json(v, open))
+                .map(|v| value_to_json(&v, open))
                 .collect();
             Ok(format!("[{}]", items?.join(",")))
         }
@@ -2965,7 +2965,7 @@ fn value_to_toml(val: &Value) -> Result<toml::Value, String> {
         ValueRepr::Char(c) => Ok(toml::Value::String(c.to_string())),
         ValueRepr::Array(arr) => {
             let items: Result<Vec<toml::Value>, String> =
-                arr.borrow().iter().map(value_to_toml).collect();
+                arr.borrow().iter().map(|v| value_to_toml(&v)).collect();
             Ok(toml::Value::Array(items?))
         }
         ValueRepr::Tuple(t) => {
