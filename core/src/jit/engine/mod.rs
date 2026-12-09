@@ -35,15 +35,15 @@ mod counters;
 mod defs;
 mod helpers;
 mod lean;
+use crate::vm::globals::{GlobalSite, GlobalSlot, SET_ANY};
 pub(crate) use cache::ClosureInlineKind;
 pub(crate) use cache::{
-    CallCacheEntry, FieldCacheEntry, FieldCacheKind, GlobalCacheEntry, MethodCacheEntry,
-    MethodInlineKind,
+    CallCacheEntry, FieldCacheEntry, FieldCacheKind, MethodCacheEntry, MethodInlineKind,
 };
 pub(crate) use counters::{HelperCounter, JitCounters};
 use counters::{counter_offsets, emit_counter_bump};
 use defs::{
-    Entry, obj_closure_module_globals_offset, vm_jit_frame_view_len_offset,
+    Entry, obj_closure_module_globals_offset, vm_globals_tag_offset, vm_jit_frame_view_len_offset,
     vm_jit_frame_view_ptr_offset, vm_limits_armed_offset, vm_loop_countdown_offset,
     vm_stack_view_len_offset, vm_stack_view_ptr_offset,
 };
@@ -75,10 +75,6 @@ pub(super) struct JitInner {
     /// can bake the raw pointer.
     pub(crate) counters: Box<JitCounters>,
 
-    /// Per-call-site inline caches for `GetGlobal`. Each compiled GetGlobal has its
-    /// own `Box<GlobalCacheEntry>` whose raw pointer is baked into emitted IR.
-    global_caches: Vec<Box<GlobalCacheEntry>>,
-
     /// Per-call-site inline caches for `Call`, one `Box<CallCacheEntry>` per
     /// compiled Call op.
     call_caches: Vec<Box<CallCacheEntry>>,
@@ -90,10 +86,6 @@ pub(super) struct JitInner {
     /// Per-field-op inline caches for `GetField`/`SetField`.
     field_caches: Vec<Box<FieldCacheEntry>>,
 
-    /// Per-global-name version cells for the GetGlobal ICs, stored in
-    /// `GlobalCacheEntry.version_cell` and read from emitted IR.
-    /// `SetGlobal`/`DefineGlobal` bump only the written name's cell.
-    global_version_cells: HashMap<String, Box<u64>>,
     /// Address of the VM's armed byte, or 0 to load it through the VM.
     limits_armed: usize,
 }
@@ -140,28 +132,9 @@ impl JitInner {
             pending_error: None,
             next_id: 0,
             counters: Box::new(JitCounters::new()),
-            global_caches: Vec::new(),
             call_caches: Vec::new(),
             method_caches: Vec::new(),
             field_caches: Vec::new(),
-            global_version_cells: HashMap::new(),
-        }
-    }
-
-    /// Stable pointer to `name`'s version cell, creating it (at version 0) on
-    /// first use.
-    pub(crate) fn global_version_cell(&mut self, name: &str) -> *mut u64 {
-        let b = self
-            .global_version_cells
-            .entry(name.to_string())
-            .or_insert_with(|| Box::new(0));
-        b.as_mut() as *mut u64
-    }
-
-    /// Invalidates every IC caching `name`.
-    pub(crate) fn bump_global_version(&mut self, name: &str) {
-        if let Some(cell) = self.global_version_cells.get_mut(name) {
-            **cell = cell.wrapping_add(1);
         }
     }
 
@@ -183,18 +156,6 @@ impl JitInner {
     /// Stable raw pointer to the counters block, safe to bake into emitted IR.
     pub(crate) fn counters_ptr(&self) -> *const JitCounters {
         self.counters.as_ref() as *const _
-    }
-
-    /// Allocates an inline-cache slot for a GetGlobal call site and returns a raw
-    /// pointer to it, stable for the JitInner's lifetime.
-    pub(crate) fn alloc_global_cache(&mut self) -> *mut GlobalCacheEntry {
-        self.global_caches.push(Box::new(GlobalCacheEntry {
-            version: u64::MAX,
-            value: crate::vm::value::Value::None,
-            version_cell: &cache::GLOBAL_VERSION_SENTINEL,
-        }));
-        let b = self.global_caches.last_mut().unwrap();
-        b.as_mut() as *mut _
     }
 
     /// Allocates an inline-cache slot for a Call site and returns a raw pointer to
@@ -401,13 +362,7 @@ impl JitInner {
             }
         }
 
-        let (get_global_count, call_count, method_call_count, field_op_count) =
-            count_ic_sites(chunk);
-        let mut global_cache_ptrs: Vec<*mut GlobalCacheEntry> =
-            Vec::with_capacity(get_global_count);
-        for _ in 0..get_global_count {
-            global_cache_ptrs.push(self.alloc_global_cache());
-        }
+        let (call_count, method_call_count, field_op_count) = count_ic_sites(chunk);
         let mut call_cache_ptrs: Vec<*mut CallCacheEntry> = Vec::with_capacity(call_count);
         for _ in 0..call_count {
             call_cache_ptrs.push(self.alloc_call_cache());
@@ -727,7 +682,6 @@ impl JitInner {
                 let mut terminated = false;
                 let mut ip: usize = 0;
                 let mut last_emitted_loc: Option<(u32, u32)> = None;
-                let mut ic_ix: usize = 0;
                 let mut call_ic_ix: usize = 0;
                 let mut method_ic_ix: usize = 0;
                 let mut field_ic_ix: usize = 0;
@@ -1120,6 +1074,76 @@ impl JitInner {
                                     chunk_loc(chunk, ip + 6),
                                 );
                                 ip += m.len;
+                            } else if let Some(m) =
+                                match_each_header(code, ip, &blocks).filter(|m| {
+                                    local_register(
+                                        &int_locals,
+                                        &live_int_slots,
+                                        &param_mirrors,
+                                        m.iter_slot,
+                                    )
+                                    .is_none()
+                                })
+                            {
+                                let register = |slot: &u16| {
+                                    local_register(
+                                        &int_locals,
+                                        &live_int_slots,
+                                        &param_mirrors,
+                                        *slot,
+                                    )
+                                };
+                                if !virt_stack.is_empty() {
+                                    virt_stack.flush_to_memory(&mut builder, vm_val);
+                                }
+                                let mut mode = if m.entry {
+                                    crate::jit::runtime::ITER_NEXT_ENTRY
+                                } else {
+                                    0
+                                };
+                                let index = match register(&m.index_slot) {
+                                    Some(var) => builder.use_var(var),
+                                    None => {
+                                        mode |= crate::jit::runtime::ITER_NEXT_INDEX_IN_SLOT;
+                                        builder.ins().iconst(types::I64, 0)
+                                    }
+                                };
+                                let (line, col) = chunk_loc(chunk, ip + 3);
+                                emit_store_current_loc(&mut builder, own_frame_ptr, line, col);
+                                last_emitted_loc = Some((line, col));
+                                let iter_slot =
+                                    builder.ins().iconst(types::I32, i64::from(m.iter_slot));
+                                let index_slot =
+                                    builder.ins().iconst(types::I32, i64::from(m.index_slot));
+                                let mode = builder.ins().iconst(types::I32, i64::from(mode));
+                                let call = builder.ins().call(
+                                    refs.iter_next,
+                                    &[vm_val, iter_slot, index_slot, index, mode],
+                                );
+                                let status = builder.inst_results(call)[0];
+                                let body_block = builder.create_block();
+                                let stop_block = builder.create_block();
+                                builder.ins().brif(status, stop_block, &[], body_block, &[]);
+
+                                builder.switch_to_block(stop_block);
+                                use cranelift_codegen::ir::condcodes::IntCC;
+                                let exhausted = builder.ins().icmp_imm_u(IntCC::Equal, status, 2);
+                                let err_block = builder.create_block();
+                                builder.ins().brif(
+                                    exhausted,
+                                    blocks[&m.exit_target],
+                                    &[],
+                                    err_block,
+                                    &[],
+                                );
+                                builder.switch_to_block(err_block);
+                                let zero64 = builder.ins().iconst(types::I64, 0);
+                                builder
+                                    .ins()
+                                    .jump(exit_block, &[status.into(), zero64.into()]);
+
+                                builder.switch_to_block(body_block);
+                                ip += EachHeader::LEN;
                             } else if let Some(m) =
                                 match_local_array_mod_index_add_update(code, chunk, ip, &blocks)
                                     .filter(|m| {
@@ -1827,30 +1851,50 @@ impl JitInner {
 
                         OpCode::GetGlobal => {
                             let idx = read_u16(code, ip + 1);
-                            let cache_ptr = global_cache_ptrs[ic_ix];
-                            ic_ix += 1;
-                            let idx_val = builder.ins().iconst(types::I32, idx as i64);
-                            let cache_val = builder.ins().iconst(ptr_ty, cache_ptr as i64);
+                            let site = emit_global_site_check(
+                                &mut builder,
+                                vm_val,
+                                chunk.global_site(idx),
+                            );
                             use cranelift_codegen::ir::MemFlagsData;
                             use cranelift_codegen::ir::condcodes::IntCC;
                             let flags = MemFlagsData::trusted();
-                            let cache_ver = builder.ins().load(types::I64, flags, cache_val, 0);
-                            let cell_ptr = builder.ins().load(
+                            let slow_block = builder.create_block();
+                            let cont_block = builder.create_block();
+                            let check_defined = builder.create_block();
+                            let module_globals = builder.ins().load(
                                 ptr_ty,
                                 flags,
-                                cache_val,
-                                GlobalCacheEntry::OFFSET_VERSION_CELL,
+                                own_frame_ptr,
+                                JitFrame::OFFSET_MODULE_GLOBALS,
                             );
-                            let vm_ver = builder.ins().load(types::I64, flags, cell_ptr, 0);
-                            let is_hit = builder.ins().icmp(IntCC::Equal, cache_ver, vm_ver);
+                            let in_main = builder.ins().icmp_imm_u(IntCC::Equal, module_globals, 0);
+                            let usable = builder.ins().band(in_main, site.matches);
+                            builder
+                                .ins()
+                                .brif(usable, check_defined, &[], slow_block, &[]);
+
+                            builder.switch_to_block(check_defined);
+                            let slot = builder.ins().load(
+                                ptr_ty,
+                                flags,
+                                site.site_ptr,
+                                GlobalSite::OFFSET_SLOT,
+                            );
+                            let defined = builder.ins().load(
+                                types::I8,
+                                flags,
+                                slot,
+                                GlobalSlot::OFFSET_DEFINED,
+                            );
                             let hit_block = builder.create_block();
-                            let miss_block = builder.create_block();
-                            let cont_block = builder.create_block();
-                            builder.ins().brif(is_hit, hit_block, &[], miss_block, &[]);
+                            builder.ins().brif(defined, hit_block, &[], slow_block, &[]);
 
                             builder.switch_to_block(hit_block);
-                            let cache_value_ptr = builder.ins().iadd_imm_s(cache_val, 8);
-                            let tag = builder.ins().load(types::I8, flags, cache_value_ptr, 0);
+                            let value_ptr = builder
+                                .ins()
+                                .iadd_imm_s(slot, i64::from(GlobalSlot::OFFSET_VALUE));
+                            let tag = builder.ins().load(types::I8, flags, value_ptr, 0);
                             let six = builder.ins().iconst(types::I8, 6);
                             let is_heap = builder.ins().icmp(IntCC::UnsignedGreaterThan, tag, six);
                             let check_builtin = builder.create_block();
@@ -1871,7 +1915,7 @@ impl JitInner {
                             let rc_ptr = builder.ins().load(
                                 types::I64,
                                 flags,
-                                cache_value_ptr,
+                                value_ptr,
                                 VALUE_INT_PAYLOAD_OFFSET as i32,
                             );
                             let strong = builder.ins().load(types::I64, flags, rc_ptr, 0);
@@ -1885,36 +1929,103 @@ impl JitInner {
                             let vsize = builder.ins().iconst(types::I64, VALUE_SIZE as i64);
                             let off = builder.ins().imul(top_v, vsize);
                             let dst = builder.ins().iadd(stack_ptr_v, off);
-                            emit_copy_value(&mut builder, cache_value_ptr, dst);
-                            let one_v = builder.ins().iconst(types::I64, 1);
-                            let new_top = builder.ins().iadd(top_v, one_v);
+                            emit_copy_value(&mut builder, value_ptr, dst);
+                            let new_top = builder.ins().iadd_imm_s(top_v, 1);
                             builder
                                 .ins()
                                 .store(flags, new_top, vm_val, vm_stack_view_len_offset());
                             builder.ins().jump(cont_block, &[]);
 
-                            builder.switch_to_block(miss_block);
-                            let call = builder
-                                .ins()
-                                .call(refs.get_global_ic, &[vm_val, cache_val, idx_val]);
+                            builder.switch_to_block(slow_block);
+                            let idx_val = builder.ins().iconst(types::I32, idx as i64);
+                            let call = builder.ins().call(refs.get_global, &[vm_val, idx_val]);
                             let status = builder.inst_results(call)[0];
-                            let err_block = builder.create_block();
-                            builder.ins().brif(status, err_block, &[], cont_block, &[]);
-                            builder.switch_to_block(err_block);
-                            let zero64 = builder.ins().iconst(types::I64, 0);
-                            builder
-                                .ins()
-                                .jump(exit_block, &[status.into(), zero64.into()]);
+                            emit_early_exit_on_err(&mut builder, exit_block, status);
+                            builder.ins().jump(cont_block, &[]);
 
                             builder.switch_to_block(cont_block);
                             ip += 3;
                         }
                         OpCode::SetGlobal => {
                             let idx = read_u16(code, ip + 1);
+                            let site = emit_global_site_check(
+                                &mut builder,
+                                vm_val,
+                                chunk.global_site(idx),
+                            );
+                            use cranelift_codegen::ir::MemFlagsData;
+                            use cranelift_codegen::ir::condcodes::IntCC;
+                            let flags = MemFlagsData::trusted();
+                            let slow_block = builder.create_block();
+                            let cont_block = builder.create_block();
+                            let check_store = builder.create_block();
+                            builder
+                                .ins()
+                                .brif(site.matches, check_store, &[], slow_block, &[]);
+
+                            builder.switch_to_block(check_store);
+                            let slot = builder.ins().load(
+                                ptr_ty,
+                                flags,
+                                site.site_ptr,
+                                GlobalSite::OFFSET_SLOT,
+                            );
+                            let stack_ptr_v = emit_load_stack_ptr(&mut builder, vm_val);
+                            let top_v = emit_load_stack_len(&mut builder, vm_val);
+                            let top_ix = builder.ins().iadd_imm_s(top_v, -1);
+                            let vsize = builder.ins().iconst(types::I64, VALUE_SIZE as i64);
+                            let off = builder.ins().imul(top_ix, vsize);
+                            let src = builder.ins().iadd(stack_ptr_v, off);
+                            let new_tag = builder.ins().load(types::I8, flags, src, 0);
+                            let old_tag = builder.ins().load(
+                                types::I8,
+                                flags,
+                                slot,
+                                GlobalSlot::OFFSET_VALUE,
+                            );
+                            let set_tag = builder.ins().load(
+                                types::I8,
+                                flags,
+                                slot,
+                                GlobalSlot::OFFSET_SET_TAG,
+                            );
+                            let plain = i64::from(VALUE_TAG_NONE);
+                            let new_plain = builder.ins().icmp_imm_u(
+                                IntCC::UnsignedLessThanOrEqual,
+                                new_tag,
+                                plain,
+                            );
+                            let old_plain = builder.ins().icmp_imm_u(
+                                IntCC::UnsignedLessThanOrEqual,
+                                old_tag,
+                                plain,
+                            );
+                            let any =
+                                builder
+                                    .ins()
+                                    .icmp_imm_u(IntCC::Equal, set_tag, i64::from(SET_ANY));
+                            let same = builder.ins().icmp(IntCC::Equal, set_tag, new_tag);
+                            let allowed = builder.ins().bor(any, same);
+                            let plain_both = builder.ins().band(new_plain, old_plain);
+                            let fast = builder.ins().band(allowed, plain_both);
+                            let store_block = builder.create_block();
+                            builder.ins().brif(fast, store_block, &[], slow_block, &[]);
+
+                            builder.switch_to_block(store_block);
+                            let dst = builder
+                                .ins()
+                                .iadd_imm_s(slot, i64::from(GlobalSlot::OFFSET_VALUE));
+                            emit_copy_value(&mut builder, src, dst);
+                            builder.ins().jump(cont_block, &[]);
+
+                            builder.switch_to_block(slow_block);
                             let idx_val = builder.ins().iconst(types::I32, idx as i64);
                             let call = builder.ins().call(refs.set_global, &[vm_val, idx_val]);
                             let status = builder.inst_results(call)[0];
                             emit_early_exit_on_err(&mut builder, exit_block, status);
+                            builder.ins().jump(cont_block, &[]);
+
+                            builder.switch_to_block(cont_block);
                             ip += 3;
                         }
                         OpCode::DefineGlobal => {
@@ -2341,9 +2452,29 @@ impl JitInner {
                             let err_block = builder.create_block();
                             builder.append_block_param(err_block, types::I32);
 
-                            builder
-                                .ins()
-                                .brif(is_closure, check_rc_block, &[], miss_block, &[]);
+                            let not_closure_block = if arg_count == 1 {
+                                builder.create_block()
+                            } else {
+                                miss_block
+                            };
+                            builder.ins().brif(
+                                is_closure,
+                                check_rc_block,
+                                &[],
+                                not_closure_block,
+                                &[],
+                            );
+                            if arg_count == 1 {
+                                builder.switch_to_block(not_closure_block);
+                                emit_inline_len_of_ascii_str(
+                                    &mut builder,
+                                    vm_val,
+                                    callee_ptr,
+                                    callee_slot,
+                                    miss_block,
+                                    ok_block,
+                                );
+                            }
 
                             builder.switch_to_block(check_rc_block);
                             let curr_rc = builder.ins().load(
@@ -3930,6 +4061,36 @@ fn emit_param_type_guard(
 
 /// Branches on a u32 status produced by a helper call: non-zero returns the
 /// status from the thunk; zero continues in a fresh "ok" block.
+/// A [`GlobalSite`]'s address in emitted code, and whether its cached slot
+/// belongs to the running VM's globals.
+struct EmittedSite {
+    site_ptr: cranelift_codegen::ir::Value,
+    matches: cranelift_codegen::ir::Value,
+}
+
+/// Emits the comparison of `site`'s tag against the running VM's globals tag.
+/// `site` belongs to a function the engine retains for as long as the code exists.
+fn emit_global_site_check(
+    builder: &mut FunctionBuilder<'_>,
+    vm_val: cranelift_codegen::ir::Value,
+    site: &GlobalSite,
+) -> EmittedSite {
+    use cranelift_codegen::ir::MemFlagsData;
+    use cranelift_codegen::ir::condcodes::IntCC;
+    let flags = MemFlagsData::trusted();
+    let site_ptr = builder
+        .ins()
+        .iconst(types::I64, site as *const GlobalSite as i64);
+    let site_tag = builder
+        .ins()
+        .load(types::I64, flags, site_ptr, GlobalSite::OFFSET_TAG);
+    let vm_tag = builder
+        .ins()
+        .load(types::I64, flags, vm_val, vm_globals_tag_offset());
+    let matches = builder.ins().icmp(IntCC::Equal, site_tag, vm_tag);
+    EmittedSite { site_ptr, matches }
+}
+
 fn emit_early_exit_on_err(
     builder: &mut FunctionBuilder<'_>,
     exit_block: Block,
@@ -4060,9 +4221,8 @@ fn read_u16(code: &[u8], offset: usize) -> u16 {
 /// Counts inline-cache sites so the translator can pre-allocate their slots.
 /// Instruction boundaries come from the canonical decoder in
 /// `compiler::opcode`.
-fn count_ic_sites(chunk: &crate::compiler::opcode::Chunk) -> (usize, usize, usize, usize) {
+fn count_ic_sites(chunk: &crate::compiler::opcode::Chunk) -> (usize, usize, usize) {
     let code = &chunk.code;
-    let mut get_globals = 0usize;
     let mut calls = 0usize;
     let mut method_calls = 0usize;
     let mut field_ops = 0usize;
@@ -4070,7 +4230,6 @@ fn count_ic_sites(chunk: &crate::compiler::opcode::Chunk) -> (usize, usize, usiz
     while ip < code.len() {
         let op = OpCode::from_byte(code[ip]).expect("scan accepted an invalid opcode");
         match op {
-            OpCode::GetGlobal => get_globals += 1,
             OpCode::Call => calls += 1,
             OpCode::MethodCall => method_calls += 1,
             OpCode::GetField | OpCode::SetField => field_ops += 1,
@@ -4080,7 +4239,7 @@ fn count_ic_sites(chunk: &crate::compiler::opcode::Chunk) -> (usize, usize, usiz
             .instruction_len(ip)
             .expect("scan accepted malformed bytecode");
     }
-    (get_globals, calls, method_calls, field_ops)
+    (calls, method_calls, field_ops)
 }
 
 struct LocalConstArithUpdate {
@@ -4382,6 +4541,75 @@ struct LocalArrayModIndexAddUpdate {
     modulus: i64,
     pop_after: bool,
     len: usize,
+}
+
+/// The variable holding local `slot` in a register, when `GetLocal` would read it from one.
+fn local_register(
+    int_locals: &HashMap<u16, Variable>,
+    live_int_slots: &HashSet<u16>,
+    param_mirrors: &HashMap<u16, Variable>,
+    slot: u16,
+) -> Option<Variable> {
+    int_locals
+        .get(&slot)
+        .filter(|_| live_int_slots.contains(&slot))
+        .or_else(|| param_mirrors.get(&slot))
+        .copied()
+}
+
+/// The header the compiler emits at the top of every non-range `each` loop:
+/// `GetLocal it, IterLen, GetLocal i, Greater, JumpIfFalse exit, Pop,
+/// GetLocal it, GetLocal i, IterGet|IterEntry`.
+struct EachHeader {
+    iter_slot: u16,
+    index_slot: u16,
+    /// Whether the step is `IterEntry` (`each k, v`) rather than `IterGet`.
+    entry: bool,
+    exit_target: usize,
+}
+
+impl EachHeader {
+    /// Bytes the header spans.
+    const LEN: usize = 19;
+}
+
+/// The `each` header starting at `ip`, if one does and no branch lands inside it.
+fn match_each_header(code: &[u8], ip: usize, blocks: &HashMap<usize, Block>) -> Option<EachHeader> {
+    if ip + EachHeader::LEN > code.len() {
+        return None;
+    }
+    if (ip + 1..ip + EachHeader::LEN).any(|i| blocks.contains_key(&i)) {
+        return None;
+    }
+    let op = |at: usize| OpCode::from_byte(code[ip + at]);
+    let iter_slot = read_u16(code, ip + 1);
+    let index_slot = read_u16(code, ip + 5);
+    let shape = op(0) == Some(OpCode::GetLocal)
+        && op(3) == Some(OpCode::IterLen)
+        && op(4) == Some(OpCode::GetLocal)
+        && op(7) == Some(OpCode::Greater)
+        && op(8) == Some(OpCode::JumpIfFalse)
+        && op(11) == Some(OpCode::Pop)
+        && op(12) == Some(OpCode::GetLocal)
+        && read_u16(code, ip + 13) == iter_slot
+        && op(15) == Some(OpCode::GetLocal)
+        && read_u16(code, ip + 16) == index_slot
+        && iter_slot != index_slot;
+    if !shape {
+        return None;
+    }
+    let entry = match op(18) {
+        Some(OpCode::IterGet) => false,
+        Some(OpCode::IterEntry) => true,
+        _ => return None,
+    };
+    let exit_target = ip + 11 + usize::from(read_u16(code, ip + 9));
+    blocks.contains_key(&exit_target).then_some(EachHeader {
+        iter_slot,
+        index_slot,
+        entry,
+        exit_target,
+    })
 }
 
 fn match_local_array_mod_index_add_update(
@@ -5350,6 +5578,94 @@ fn emit_inline_replace_top2_with_bool(
 /// `stack_view.len`. Otherwise falls back to the helper so Rc-bearing values are
 /// dropped correctly.
 #[inline]
+/// Emits `len(s)` for a call of the `len` builtin on a shared ASCII string:
+/// the callee slot becomes the character count and the argument's reference
+/// is released. Branches to `ok_block` when it applies and to `fallback`
+/// otherwise, with the stack untouched.
+fn emit_inline_len_of_ascii_str(
+    builder: &mut FunctionBuilder<'_>,
+    vm_val: cranelift_codegen::ir::Value,
+    callee_ptr: cranelift_codegen::ir::Value,
+    callee_slot: cranelift_codegen::ir::Value,
+    fallback: Block,
+    ok_block: Block,
+) {
+    use crate::vm::value::{BuiltinFn, OxStr, VALUE_TAG_BUILTIN, VALUE_TAG_STRING};
+    use cranelift_codegen::ir::MemFlagsData;
+    use cranelift_codegen::ir::condcodes::IntCC;
+    let flags = MemFlagsData::trusted();
+
+    let callee_tag = builder.ins().load(types::I8, flags, callee_ptr, 0);
+    let is_builtin =
+        builder
+            .ins()
+            .icmp_imm_u(IntCC::Equal, callee_tag, i64::from(VALUE_TAG_BUILTIN));
+    let check_fn = builder.create_block();
+    builder.ins().brif(is_builtin, check_fn, &[], fallback, &[]);
+
+    builder.switch_to_block(check_fn);
+    let func = builder.ins().load(
+        types::I64,
+        flags,
+        callee_ptr,
+        VALUE_INT_PAYLOAD_OFFSET as i32,
+    );
+    let len_fn = crate::vm::builtins::builtin_len as BuiltinFn as usize as i64;
+    let is_len = builder.ins().icmp_imm_s(IntCC::Equal, func, len_fn);
+    let check_arg = builder.create_block();
+    builder.ins().brif(is_len, check_arg, &[], fallback, &[]);
+
+    builder.switch_to_block(check_arg);
+    let arg_ptr = builder.ins().iadd_imm_s(callee_ptr, VALUE_SIZE as i64);
+    let arg_tag = builder.ins().load(types::I8, flags, arg_ptr, 0);
+    let is_str = builder
+        .ins()
+        .icmp_imm_u(IntCC::Equal, arg_tag, i64::from(VALUE_TAG_STRING));
+    let check_str = builder.create_block();
+    builder.ins().brif(is_str, check_str, &[], fallback, &[]);
+
+    builder.switch_to_block(check_str);
+    let str_ptr = builder
+        .ins()
+        .load(types::I64, flags, arg_ptr, VALUE_INT_PAYLOAD_OFFSET as i32);
+    let meta = builder
+        .ins()
+        .load(types::I64, flags, str_ptr, OxStr::META_OFFSET);
+    let strong = builder
+        .ins()
+        .load(types::I64, flags, str_ptr, OxStr::STRONG_OFFSET);
+    let flag = builder.ins().iconst(types::I64, OxStr::ASCII_FLAG as i64);
+    let ascii_bits = builder.ins().band(meta, flag);
+    let is_ascii = builder.ins().icmp_imm_u(IntCC::NotEqual, ascii_bits, 0);
+    let shared = builder
+        .ins()
+        .icmp_imm_u(IntCC::UnsignedGreaterThan, strong, 1);
+    let applies = builder.ins().band(is_ascii, shared);
+    let inline_block = builder.create_block();
+    builder
+        .ins()
+        .brif(applies, inline_block, &[], fallback, &[]);
+
+    builder.switch_to_block(inline_block);
+    let strong_new = builder.ins().iadd_imm_s(strong, -1);
+    builder
+        .ins()
+        .store(flags, strong_new, str_ptr, OxStr::STRONG_OFFSET);
+    let chars = builder.ins().band_not(meta, flag);
+    let int_tag = builder
+        .ins()
+        .iconst(types::I8, i64::from(VALUE_TAG_INTEGER));
+    builder.ins().store(flags, int_tag, callee_ptr, 0);
+    builder
+        .ins()
+        .store(flags, chars, callee_ptr, VALUE_INT_PAYLOAD_OFFSET as i32);
+    let new_len = builder.ins().iadd_imm_s(callee_slot, 1);
+    builder
+        .ins()
+        .store(flags, new_len, vm_val, vm_stack_view_len_offset());
+    builder.ins().jump(ok_block, &[]);
+}
+
 fn emit_inline_pop_tag_gated(
     builder: &mut FunctionBuilder<'_>,
     refs: &HelperRefs,
@@ -5382,6 +5698,36 @@ fn emit_inline_pop_tag_gated(
     builder.ins().jump(cont_block, &[]);
 
     builder.switch_to_block(slow_block);
+    let builtin_tag = builder.ins().iconst(types::I8, 13);
+    let is_builtin = builder.ins().icmp(IntCC::Equal, tag, builtin_tag);
+    let shared_block = builder.create_block();
+    let helper_block = builder.create_block();
+    let refcounted_block = builder.create_block();
+    builder
+        .ins()
+        .brif(is_builtin, fast_block, &[], refcounted_block, &[]);
+
+    builder.switch_to_block(refcounted_block);
+    let rc_ptr = builder
+        .ins()
+        .load(types::I64, flags, slot_ptr, VALUE_INT_PAYLOAD_OFFSET as i32);
+    let strong = builder.ins().load(types::I64, flags, rc_ptr, 0);
+    let still_shared = builder
+        .ins()
+        .icmp_imm_u(IntCC::UnsignedGreaterThan, strong, 1);
+    builder
+        .ins()
+        .brif(still_shared, shared_block, &[], helper_block, &[]);
+
+    builder.switch_to_block(shared_block);
+    let strong_new = builder.ins().iadd_imm_s(strong, -1);
+    builder.ins().store(flags, strong_new, rc_ptr, 0);
+    builder
+        .ins()
+        .store(flags, top_idx, vm_val, vm_stack_view_len_offset());
+    builder.ins().jump(cont_block, &[]);
+
+    builder.switch_to_block(helper_block);
     builder.ins().call(refs.pop, &[vm_val]);
     builder.ins().jump(cont_block, &[]);
 

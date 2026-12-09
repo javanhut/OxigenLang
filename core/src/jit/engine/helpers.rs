@@ -35,6 +35,7 @@ pub(super) struct HelperIds {
     pub range_limit: FuncId,
     pub check_return: FuncId,
     pub local_add_array_mod_index: FuncId,
+    pub iter_next: FuncId,
     pub struct_field_add_const: FuncId,
     pub struct_field_add_local: FuncId,
 
@@ -82,7 +83,6 @@ pub(super) struct HelperIds {
     pub op_call_miss: FuncId,
 
     pub get_global: FuncId,
-    pub get_global_ic: FuncId,
     pub set_global: FuncId,
     pub define_global: FuncId,
     pub define_global_typed: FuncId,
@@ -134,6 +134,7 @@ pub(super) struct HelperRefs {
     pub range_limit: FuncRef,
     pub check_return: FuncRef,
     pub local_add_array_mod_index: FuncRef,
+    pub iter_next: FuncRef,
     pub struct_field_add_const: FuncRef,
     pub struct_field_add_local: FuncRef,
     pub get_local: FuncRef,
@@ -174,7 +175,6 @@ pub(super) struct HelperRefs {
     pub op_call_miss: FuncRef,
     #[allow(dead_code)]
     pub get_global: FuncRef,
-    pub get_global_ic: FuncRef,
     pub set_global: FuncRef,
     pub define_global: FuncRef,
     pub define_global_typed: FuncRef,
@@ -242,6 +242,7 @@ pub(super) fn register_helpers(builder: &mut JITBuilder) {
         "jit_local_add_array_mod_index",
         runtime::jit_local_add_array_mod_index
     );
+    reg!("jit_iter_next", runtime::jit_iter_next);
     reg!(
         "jit_struct_field_add_const",
         runtime::jit_struct_field_add_const
@@ -320,7 +321,6 @@ pub(super) fn register_helpers(builder: &mut JITBuilder) {
         runtime::jit_replace_top2_with_bool
     );
     reg!("jit_current_slot_offset", runtime::jit_current_slot_offset);
-    reg!("jit_get_global_ic", runtime::jit_get_global_ic);
 }
 
 pub(super) fn declare_helpers(module: &mut JITModule) -> HelperIds {
@@ -420,6 +420,18 @@ pub(super) fn declare_helpers(module: &mut JITModule) -> HelperIds {
         .returns
         .push(AbiParam::new(types::I32));
 
+    let mut sig_vm_2u32_i64_u32_to_u32 = module.make_signature();
+    sig_vm_2u32_i64_u32_to_u32.params.extend([
+        AbiParam::new(ptr_ty),
+        AbiParam::new(types::I32),
+        AbiParam::new(types::I32),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I32),
+    ]);
+    sig_vm_2u32_i64_u32_to_u32
+        .returns
+        .push(AbiParam::new(types::I32));
+
     let mut sig_vm_3u32_i64_u32_to_u32 = module.make_signature();
     sig_vm_3u32_i64_u32_to_u32
         .params
@@ -503,6 +515,7 @@ pub(super) fn declare_helpers(module: &mut JITModule) -> HelperIds {
             "jit_local_add_array_mod_index",
             &sig_vm_3u32_i64_u32_to_u32,
         ),
+        iter_next: decl(module, "jit_iter_next", &sig_vm_2u32_i64_u32_to_u32),
         struct_field_add_const: decl(
             module,
             "jit_struct_field_add_const",
@@ -547,7 +560,6 @@ pub(super) fn declare_helpers(module: &mut JITModule) -> HelperIds {
         op_call_hit: decl(module, "jit_op_call_hit", &sig_vm_ptr_to_u32),
         op_call_miss: decl(module, "jit_op_call_miss", &sig_vm_u32_ptr_to_u32),
         get_global: decl(module, "jit_get_global", sig_vm_u32_fallible),
-        get_global_ic: decl(module, "jit_get_global_ic", &sig_vm_ptr_u32_to_u32),
         set_global: decl(module, "jit_set_global", sig_vm_u32_fallible),
         define_global: decl(module, "jit_define_global", sig_vm_u32_fallible),
         define_global_typed: decl(module, "jit_define_global_typed", &sig_vm_3u32_to_u32),
@@ -598,6 +610,7 @@ pub(super) fn declare_helper_refs(
         range_limit: r(ids.range_limit),
         check_return: r(ids.check_return),
         local_add_array_mod_index: r(ids.local_add_array_mod_index),
+        iter_next: r(ids.iter_next),
         struct_field_add_const: r(ids.struct_field_add_const),
         struct_field_add_local: r(ids.struct_field_add_local),
         get_local: r(ids.get_local),
@@ -634,7 +647,6 @@ pub(super) fn declare_helper_refs(
         op_call_hit: r(ids.op_call_hit),
         op_call_miss: r(ids.op_call_miss),
         get_global: r(ids.get_global),
-        get_global_ic: r(ids.get_global_ic),
         set_global: r(ids.set_global),
         define_global: r(ids.define_global),
         define_global_typed: r(ids.define_global_typed),

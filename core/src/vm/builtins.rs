@@ -372,7 +372,7 @@ fn builtin_println(args: &[Value]) -> Value {
     Value::None
 }
 
-fn builtin_len(args: &[Value]) -> Value {
+pub(crate) fn builtin_len(args: &[Value]) -> Value {
     if args.len() != 1 {
         return Value::Error(rc_str("len() takes exactly 1 argument"));
     }
@@ -390,7 +390,11 @@ fn builtin_len(args: &[Value]) -> Value {
 }
 
 /// The error an in-place builtin returns for a collection `lock` made read-only.
+#[inline]
 fn locked_error(target: &Value, func: &str) -> Option<Value> {
+    if !target.is_locked() {
+        return None;
+    }
     target.locked_description().map(|what| {
         Value::Error(rc_str(format!(
             "{func}() cannot change {what}: `lock` makes a value permanently read-only; \
@@ -399,26 +403,34 @@ fn locked_error(target: &Value, func: &str) -> Option<Value> {
     })
 }
 
-fn builtin_push(args: &[Value]) -> Value {
+pub(crate) fn builtin_push(args: &[Value]) -> Value {
     if args.len() != 2 {
         return Value::Error(rc_str("push() takes exactly 2 arguments"));
     }
-    if let Some(e) = locked_error(&args[0], "push") {
-        return e;
+    push_value(&args[0], args[1].clone()).unwrap_or_else(|e| e)
+}
+
+/// `push(target, value)`: appends `value` to an array or adds it to a set,
+/// returning `target`, or the error value `push` reports.
+pub(crate) fn push_value(target: &Value, value: Value) -> Result<Value, Value> {
+    if let Some(e) = locked_error(target, "push") {
+        return Err(e);
     }
-    match args[0].repr() {
+    match target.repr() {
         ValueRepr::Array(arr) => {
-            arr.borrow_mut().push(args[1].clone());
-            args[0].clone()
+            arr.borrow_mut().push(value);
+            Ok(target.clone())
         }
         ValueRepr::Set(s) => {
-            if let Some(e) = non_hashable_key_error(&args[1], "set element") {
-                return e;
+            if let Some(e) = non_hashable_key_error(&value, "set element") {
+                return Err(e);
             }
-            s.borrow_mut().insert(args[1].clone());
-            args[0].clone()
+            s.borrow_mut().insert(value);
+            Ok(target.clone())
         }
-        _ => Value::Error(rc_str("push() requires an array or set as first argument")),
+        _ => Err(Value::Error(rc_str(
+            "push() requires an array or set as first argument",
+        ))),
     }
 }
 
@@ -652,37 +664,27 @@ fn builtin_str(args: &[Value]) -> Value {
     }
 }
 
-/// `n` in decimal, formatted on the stack and copied once into the string.
+/// `n` in decimal, written into a stack buffer and copied once into the string.
 fn int_to_str(n: i64) -> crate::vm::value::OxStr {
-    use std::fmt::Write;
-
-    struct Digits {
-        bytes: [u8; 20],
-        len: usize,
-    }
-
-    impl Write for Digits {
-        fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            let end = self.len + s.len();
-            self.bytes
-                .get_mut(self.len..end)
-                .ok_or(std::fmt::Error)?
-                .copy_from_slice(s.as_bytes());
-            self.len = end;
-            Ok(())
+    const DIGITS: &[u8; 10] = b"0123456789";
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    let mut rest = n.unsigned_abs();
+    loop {
+        pos -= 1;
+        buf[pos] = DIGITS[(rest % 10) as usize];
+        rest /= 10;
+        if rest == 0 {
+            break;
         }
     }
-
-    let mut digits = Digits {
-        bytes: [0; 20],
-        len: 0,
-    };
-    match write!(digits, "{n}") {
-        Ok(()) => crate::vm::value::OxStr::new(
-            std::str::from_utf8(&digits.bytes[..digits.len]).expect("decimal digits are ASCII"),
-        ),
-        Err(_) => rc_str(n.to_string()),
+    if n < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
     }
+    crate::vm::value::OxStr::new(
+        std::str::from_utf8(&buf[pos..]).expect("decimal digits and '-' are ASCII"),
+    )
 }
 
 fn builtin_int(args: &[Value]) -> Value {

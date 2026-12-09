@@ -2,6 +2,7 @@ pub mod builtins;
 pub mod capabilities;
 pub mod collections;
 pub mod ffi;
+pub(crate) mod globals;
 pub mod intern;
 pub mod limits;
 pub mod oxstr;
@@ -10,6 +11,7 @@ pub mod vector;
 
 use crate::compiler::opcode::OpCode;
 use crate::jit::JitEngine;
+use crate::vm::globals::{Binding, GlobalError, GlobalTable};
 use crate::vm::value::*;
 pub use capabilities::Capability;
 use std::cell::RefCell;
@@ -194,6 +196,15 @@ pub(crate) fn find_stdlib_path() -> PathBuf {
     PathBuf::from("stdlib")
 }
 
+/// Which kind of write to a global was refused, for the error message.
+#[derive(Clone, Copy)]
+enum GlobalWrite {
+    /// `x = v`.
+    Assign,
+    /// `x := v` or a typed declaration.
+    Declare,
+}
+
 /// A call frame: one per active function invocation.
 #[derive(Debug)]
 struct CallFrame {
@@ -338,7 +349,7 @@ pub struct VM {
     #[allow(dead_code)]
     jit_frames: Vec<JitFrame>,
     frames: Vec<CallFrame>,
-    globals: HashMap<String, Value>,
+    globals: GlobalTable,
     open_upvalues: Vec<Rc<RefCell<Upvalue>>>,
 
     pub current_file: Option<PathBuf>,
@@ -352,11 +363,6 @@ pub struct VM {
     source: String,
 
     script_args: Vec<String>,
-
-    global_mutability: HashMap<String, bool>,
-    global_type_constraints: HashMap<String, Option<String>>,
-    /// Globals declared with `lock`: never reassigned or re-declared.
-    locked_globals: std::collections::HashSet<String>,
 
     /// Active error handlers (innermost last). `PushHandler`/`PopHandler` manage
     /// this; on a runtime error the interpreter loop unwinds to the top handler
@@ -428,8 +434,12 @@ impl VM {
     }
 
     pub fn new_with_mode(mode: ExecutionMode) -> Self {
-        let mut globals = HashMap::new();
-        builtins::register_builtins(&mut globals);
+        let mut builtin_map = HashMap::new();
+        builtins::register_builtins(&mut builtin_map);
+        let mut globals = GlobalTable::new();
+        for (name, value) in builtin_map {
+            globals.put(&name, value);
+        }
 
         let mut stack: Vec<Value> = Vec::with_capacity(STACK_MAX);
         let mut jit_frames: Vec<JitFrame> = Vec::with_capacity(FRAMES_MAX);
@@ -459,9 +469,6 @@ impl VM {
             is_main_context: true,
             source: String::new(),
             script_args: Vec::new(),
-            global_mutability: HashMap::new(),
-            global_type_constraints: HashMap::new(),
-            locked_globals: std::collections::HashSet::new(),
             error_handlers: Vec::new(),
             jit: JitEngine::new(),
             execution_mode: mode,
@@ -494,6 +501,12 @@ impl VM {
     #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     pub const fn stack_view_offset() -> usize {
         std::mem::offset_of!(VM, stack_view)
+    }
+
+    /// Byte offset of the tag of the VM's global table, which compiled code
+    /// compares against [`globals::GlobalSite`] tags.
+    pub const fn globals_tag_offset() -> usize {
+        std::mem::offset_of!(VM, globals) + GlobalTable::OFFSET_TAG
     }
 
     /// Byte offset of `limits_armed`, the pointer JIT-compiled loops check.
@@ -543,8 +556,8 @@ impl VM {
             .iter()
             .map(|a| Value::String(rc_str(a.as_str())))
             .collect();
-        self.globals.insert(
-            "__args".to_string(),
+        self.globals.put(
+            "__args",
             Value::Array(Rc::new(RefCell::new(args_val.into()))),
         );
     }
@@ -678,8 +691,7 @@ impl VM {
 
     /// A global the host sets from outside any script.
     fn set_host_global(&mut self, name: &str, value: Value) {
-        self.jit.bump_global_version(name);
-        self.globals.insert(name.to_string(), value);
+        self.globals.put(name, value);
     }
 
     /// Drop the module at `path`, and every cached module that imported it,
@@ -766,13 +778,13 @@ impl VM {
     }
 
     /// Iterate all globals.
-    pub fn globals_iter(&self) -> impl Iterator<Item = (&String, &Value)> {
+    pub fn globals_iter(&self) -> impl Iterator<Item = (&str, &Value)> {
         self.globals.iter()
     }
 
     /// Install a global.
     pub fn define_global(&mut self, name: String, val: Value) {
-        self.globals.insert(name, val);
+        self.globals.put(&name, val);
     }
 
     /// Where the module whose globals are `globals` was loaded from, if this
@@ -806,12 +818,8 @@ impl VM {
         let saved = self.globals.get(&bound).cloned();
         self.import_module(&path_str, &[])?;
         match saved {
-            Some(v) => {
-                self.globals.insert(bound, v);
-            }
-            None => {
-                self.globals.remove(&bound);
-            }
+            Some(v) => self.globals.put(&bound, v),
+            None => self.globals.undefine(&bound),
         }
         self.loaded_module_globals(path)
             .ok_or_else(|| self.runtime_error(&format!("module not loaded: {}", path.display())))
@@ -879,12 +887,32 @@ impl VM {
     }
 
     pub(crate) fn handle_get_global(&mut self, name_idx: u16) -> Result<(), VMError> {
+        if !self.has_active_module_globals() {
+            let site = self.active_closure().function.chunk.global_site(name_idx);
+            if let Some(val) = self.globals.read_cached(site) {
+                let val = val.clone();
+                self.push(val);
+                return Ok(());
+            }
+        }
+        self.get_global_by_name(name_idx)
+    }
+
+    /// `GetGlobal` when the name has to be looked up: the first read at a
+    /// site, a read inside a module function, or an undefined name.
+    #[cold]
+    fn get_global_by_name(&mut self, name_idx: u16) -> Result<(), VMError> {
         let name = self.name_constant(name_idx)?;
-        let found = self
-            .active_module_globals()
-            .and_then(|mg| mg.get(name.as_ref()))
-            .cloned()
-            .or_else(|| self.globals.get(name.as_ref()).cloned());
+        let found = match self.active_module_globals() {
+            Some(mg) => mg
+                .get(name.as_ref())
+                .or_else(|| self.globals.get(&name))
+                .cloned(),
+            None => {
+                let site = self.active_closure().function.chunk.global_site(name_idx);
+                self.globals.read(site, &name).cloned()
+            }
+        };
         match found {
             Some(val) => {
                 self.push(val);
@@ -898,74 +926,65 @@ impl VM {
     }
 
     pub(crate) fn handle_set_global(&mut self, name_idx: u16) -> Result<(), VMError> {
-        let name = self.name_constant(name_idx)?;
-        if !self.globals.contains_key(name.as_ref()) {
-            return Err(self.runtime_error_hint(
-                &format!("undefined variable: {}", name),
-                "use `:=` to declare new variables, or `=` to reassign an existing typed variable",
-            ));
-        }
-        self.reject_locked_global(&name, "change")?;
-        if let Some(false) = self.global_mutability.get(name.as_ref()) {
-            return Err(self.runtime_error_hint(
-                &format!("cannot assign to immutable variable `{}`", name),
-                "`=` binds immutably; declare it with `:=` to allow reassignment",
-            ));
-        }
-        let constraint = self
-            .global_type_constraints
-            .get(name.as_ref())
-            .and_then(|c| c.clone());
-        if let Some(expected) = constraint {
-            let actual = self.peek(0).effective_type_name();
-            if !type_matches(&expected, &actual) {
-                return Err(self.runtime_error_hint(
-                    &format!("type mismatch: expected {}, got {}", expected, actual),
-                    &format!("'{}' is locked to type {}", name, expected),
-                ));
+        let function = Rc::clone(&self.active_closure().function);
+        let chunk = &function.chunk;
+        let val = self.peek(0).clone();
+        let name = || match chunk.constants[usize::from(name_idx)].repr() {
+            ValueRepr::String(s) => s.clone(),
+            _ => OxStr::default(),
+        };
+        match self.globals.assign(chunk.global_site(name_idx), name, val) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let name = self.name_constant(name_idx)?;
+                Err(self.global_error(&name, e, GlobalWrite::Assign))
             }
         }
-        let val = self.peek(0).clone();
-        self.globals.insert(name.to_string(), val);
-        self.jit.bump_global_version(name.as_str());
-        Ok(())
     }
 
-    /// A locked global can never be reassigned or declared again.
-    fn reject_locked_global(&self, name: &str, verb: &str) -> Result<(), VMError> {
-        if self.locked_globals.contains(name) {
-            return Err(self.runtime_error_hint(
+    /// The runtime error for a refused write to global `name`.
+    #[cold]
+    fn global_error(&self, name: &str, err: GlobalError, write: GlobalWrite) -> VMError {
+        let verb = match write {
+            GlobalWrite::Assign => "change",
+            GlobalWrite::Declare => "declare",
+        };
+        match err {
+            GlobalError::Undefined => self.runtime_error_hint(
+                &format!("undefined variable: {}", name),
+                "use `:=` to declare new variables, or `=` to reassign an existing typed variable",
+            ),
+            GlobalError::Locked => self.runtime_error_hint(
                 &format!("cannot {verb} locked variable `{name}`"),
                 "`lock` makes a variable permanently read-only: it can't be reassigned or \
                  overridden with `:=`; use a new name",
-            ));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn handle_define_global(&mut self, name_idx: u16) -> Result<(), VMError> {
-        let name = self.name_constant(name_idx)?;
-        self.reject_locked_global(&name, "declare")?;
-        let constraint = self
-            .global_type_constraints
-            .get(name.as_ref())
-            .and_then(|c| c.clone());
-        if let Some(expected) = constraint {
-            let actual = self.peek(0).effective_type_name();
-            if !type_matches(&expected, &actual) {
-                return Err(self.runtime_error_hint(
+            ),
+            GlobalError::Immutable => self.runtime_error_hint(
+                &format!("cannot assign to immutable variable `{}`", name),
+                "`=` binds immutably; declare it with `:=` to allow reassignment",
+            ),
+            GlobalError::Mismatch { expected, actual } => match write {
+                GlobalWrite::Assign => self.runtime_error_hint(
+                    &format!("type mismatch: expected {}, got {}", expected, actual),
+                    &format!("'{}' is locked to type {}", name, expected),
+                ),
+                GlobalWrite::Declare => self.runtime_error_hint(
                     &format!(
                         "type mismatch: '{}' is locked to {}, got {}",
                         name, expected, actual
                     ),
                     "use an explicit type annotation to change the locked type",
-                ));
-            }
+                ),
+            },
         }
+    }
+
+    pub(crate) fn handle_define_global(&mut self, name_idx: u16) -> Result<(), VMError> {
+        let name = self.name_constant(name_idx)?;
         let val = self.pop();
-        self.globals.insert(name.to_string(), val);
-        self.jit.bump_global_version(name.as_str());
-        Ok(())
+        self.globals
+            .define(&name, val)
+            .map_err(|e| self.global_error(&name, e, GlobalWrite::Declare))
     }
 
     /// `mode` is the `DefineGlobalTyped` operand: 0 for `x <T> = v`
@@ -977,20 +996,16 @@ impl VM {
         type_idx: u16,
     ) -> Result<(), VMError> {
         let name = self.name_constant(name_idx)?;
-        self.reject_locked_global(&name, "declare")?;
         let type_name = self.current_constant(type_idx);
         let val = self.pop();
-        self.globals.insert(name.to_string(), val);
-        self.global_mutability.insert(name.to_string(), mode == 1);
-        if mode == 2 {
-            self.locked_globals.insert(name.to_string());
-        }
-        if let Some(tn) = type_name.as_string() {
-            self.global_type_constraints
-                .insert(name.to_string(), Some(tn.to_string()));
-        }
-        self.jit.bump_global_version(name.as_str());
-        Ok(())
+        self.globals
+            .define_typed(
+                &name,
+                val,
+                Binding::from_mode(mode),
+                type_name.as_string().map(|t| t.as_str()),
+            )
+            .map_err(|e| self.global_error(&name, e, GlobalWrite::Declare))
     }
 
     pub(crate) fn handle_get_upvalue(&mut self, idx: u16) -> Result<(), VMError> {
@@ -2054,8 +2069,7 @@ impl VM {
         self.frames.last().and_then(|f| f.module_globals.clone())
     }
 
-    /// Presence-only test for `active_module_globals`. Only called from JIT code.
-    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    /// Presence-only test for `active_module_globals`.
     #[inline(always)]
     pub(crate) fn has_active_module_globals(&self) -> bool {
         if self.jit_executing.get()
@@ -3177,11 +3191,7 @@ impl VM {
                     let name_idx = self.frames[frame_idx].read_u16();
                     let name = self.frames[frame_idx].read_constant(name_idx).clone();
                     if let Some(var_name) = name.as_string() {
-                        let is_mut = self
-                            .global_mutability
-                            .get(var_name.as_ref())
-                            .copied()
-                            .unwrap_or(true);
+                        let is_mut = self.globals.is_mutable(var_name.as_ref());
                         self.push(Value::Boolean(is_mut));
                     } else {
                         self.push(Value::Boolean(true));
@@ -3222,8 +3232,7 @@ impl VM {
                     let name_idx = self.frames[frame_idx].read_u16();
                     let name = self.frames[frame_idx].read_constant(name_idx).clone();
                     if let Some(var_name) = name.as_string() {
-                        let has_constraint =
-                            self.global_type_constraints.contains_key(var_name.as_ref());
+                        let has_constraint = self.globals.is_typed(var_name.as_ref());
                         self.push(Value::Boolean(!has_constraint));
                     } else {
                         self.push(Value::Boolean(true));
@@ -3885,6 +3894,50 @@ impl VM {
         }
     }
 
+    /// Calls builtin `func` with the top `arg_count` stack values as its
+    /// arguments, replacing them and the callee below them with the result.
+    pub(crate) fn call_builtin(
+        &mut self,
+        func: BuiltinFn,
+        arg_count: usize,
+    ) -> Result<(), VMError> {
+        let start = self.stack.len() - arg_count;
+        let result =
+            if arg_count == 2 && std::ptr::fn_addr_eq(func, builtins::builtin_push as BuiltinFn) {
+                let value = self.pop();
+                let target = self.pop();
+                self.pop();
+                builtins::push_value(&target, value).unwrap_or_else(|e| e)
+            } else {
+                let is_spawn = std::ptr::fn_addr_eq(
+                    func,
+                    crate::concurrent::builtin_spawn as fn(&[Value]) -> Value,
+                );
+                if is_spawn {
+                    self.snapshot_spawn_closure(start);
+                }
+                let result = if is_spawn {
+                    crate::concurrent::spawn_with_vm(self, &self.stack[start..])
+                } else if let Some(with_vm) = crate::concurrent::with_vm(func) {
+                    with_vm(self, &self.stack[start..])
+                } else {
+                    func(&self.stack[start..])
+                };
+                self.stack_truncate(start - 1);
+                result
+            };
+        if let Value::Error(ref msg) = result {
+            return Err(VMError {
+                message: msg.to_string(),
+                line: self.current_line(),
+                code: crate::diagnostics::registry::RUNTIME_ERROR,
+                tag: None,
+            });
+        }
+        self.push(result);
+        Ok(())
+    }
+
     pub(crate) fn call_value(
         &mut self,
         arg_count: usize,
@@ -3923,33 +3976,7 @@ impl VM {
                         "named arguments are not supported for built-in functions",
                     ));
                 }
-
-                let start = self.stack.len() - arg_count;
-                let is_spawn = std::ptr::fn_addr_eq(
-                    func,
-                    crate::concurrent::builtin_spawn as fn(&[Value]) -> Value,
-                );
-                if is_spawn {
-                    self.snapshot_spawn_closure(start);
-                }
-                let result = if is_spawn {
-                    crate::concurrent::spawn_with_vm(self, &self.stack[start..])
-                } else if let Some(with_vm) = crate::concurrent::with_vm(func) {
-                    with_vm(self, &self.stack[start..])
-                } else {
-                    func(&self.stack[start..])
-                };
-                self.stack_truncate(start - 1);
-                if let Value::Error(ref msg) = result {
-                    return Err(VMError {
-                        message: msg.to_string(),
-                        line: self.current_line(),
-                        code: crate::diagnostics::registry::RUNTIME_ERROR,
-                        tag: None,
-                    });
-                }
-                self.push(result);
-                Ok(())
+                self.call_builtin(func, arg_count)
             }
             ValueRepr::StructDef(def) => {
                 let start = self.stack.len() - arg_count;
@@ -5075,7 +5102,7 @@ impl VM {
             self.runtime_error(&format!("error in module '{}': {}", path_str, e.message))
         })?;
 
-        let globals_rc = Rc::new(sub_vm.globals);
+        let globals_rc = Rc::new(std::mem::take(&mut sub_vm.globals).into_map());
         for value in globals_rc.values() {
             match value.repr() {
                 ValueRepr::Closure(closure) => {
@@ -5107,8 +5134,7 @@ impl VM {
     ) -> Result<(), VMError> {
         if selective_names.is_empty() {
             let name = path_str.rsplit('/').next().unwrap_or(path_str).to_string();
-            self.jit.bump_global_version(&name);
-            self.globals.insert(name, Value::Module(Rc::clone(module)));
+            self.globals.put(&name, Value::Module(Rc::clone(module)));
         } else {
             for name in selective_names {
                 if module.hidden.contains(name) {
@@ -5118,8 +5144,7 @@ impl VM {
                     ));
                 }
                 if let Some(val) = module.globals.get(name) {
-                    self.globals.insert(name.clone(), val.clone());
-                    self.jit.bump_global_version(name);
+                    self.globals.put(name, val.clone());
                 }
             }
         }

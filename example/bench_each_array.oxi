@@ -1,0 +1,18 @@
+fun run(n <int>) <int> {
+    items <array>
+    i <int> := 0
+    repeat when i < n {
+        push(items, i % 13)
+        i = i + 1
+    }
+    total <int> := 0
+    round <int> := 0
+    repeat when round < 5 {
+        each x in items {
+            total = total + x
+        }
+        round = round + 1
+    }
+    total
+}
+println(run(1000000))

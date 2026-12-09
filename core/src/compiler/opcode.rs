@@ -773,11 +773,23 @@ pub struct Chunk {
     cur_column: u32,
     /// Cache for [`Chunk::stack_bound`], filled on first use.
     stack_bound: std::cell::OnceCell<usize>,
+    /// One [`GlobalSite`](crate::vm::globals::GlobalSite) per constant, made on first use by [`Chunk::global_site`].
+    global_sites: std::cell::OnceCell<Box<[crate::vm::globals::GlobalSite]>>,
     /// `(offset of a SetLocalLocked, type_name constant)`, sorted by offset.
     pub local_locks: Vec<(usize, u16)>,
 }
 
 impl Chunk {
+    /// The cached resolution of the global named by constant `idx`.
+    #[inline]
+    pub(crate) fn global_site(&self, idx: u16) -> &crate::vm::globals::GlobalSite {
+        &self.global_sites.get_or_init(|| {
+            (0..self.constants.len())
+                .map(|_| crate::vm::globals::GlobalSite::default())
+                .collect()
+        })[usize::from(idx)]
+    }
+
     pub fn new() -> Self {
         Chunk {
             code: Vec::new(),
@@ -786,6 +798,7 @@ impl Chunk {
             columns: Vec::new(),
             cur_column: 0,
             stack_bound: std::cell::OnceCell::new(),
+            global_sites: std::cell::OnceCell::new(),
             local_locks: Vec::new(),
         }
     }

@@ -21,6 +21,10 @@ pub const VALUE_TAG_CLOSURE: u8 = 12;
 pub const VALUE_TAG_STRUCT_INSTANCE: u8 = 15;
 /// Numeric tag of `Value::None`, the seventh variant under the `#[repr(u8)]` layout. Pinned by `value_none_tag_is_pinned`.
 pub const VALUE_TAG_NONE: u8 = 6;
+/// Numeric tag of `Value::String`. Pinned by `value_string_and_builtin_tags_are_pinned`.
+pub const VALUE_TAG_STRING: u8 = 7;
+/// Numeric tag of `Value::Builtin`. Pinned by `value_string_and_builtin_tags_are_pinned`.
+pub const VALUE_TAG_BUILTIN: u8 = 13;
 
 /// Byte offset of the i64 payload inside a `Value::Integer(i64)`: the discriminant occupies byte 0 and the payload is aligned to 8.
 pub const VALUE_INT_PAYLOAD_OFFSET: usize = 8;
@@ -75,6 +79,14 @@ mod layout_tests {
         let payload_f = unsafe { *ptr_f.add(1) };
         assert_eq!(tag_f, 3);
         assert_eq!(payload_f, 0, "Boolean(false) payload byte must be 0");
+    }
+
+    /// The `Value::String` and `Value::Builtin` tags match the pinned constants.
+    #[test]
+    fn value_string_and_builtin_tags_are_pinned() {
+        assert_eq!(Value::String(OxStr::default()).tag(), VALUE_TAG_STRING);
+        let builtin: BuiltinFn = |_| Value::None;
+        assert_eq!(Value::Builtin(builtin).tag(), VALUE_TAG_BUILTIN);
     }
 
     /// The `Value::None` tag byte matches the pinned constant.
@@ -1456,6 +1468,12 @@ impl Value {
             Value::Host(h) => type_matches(expected, &h.type_name),
             other => type_matches(expected, other.type_name()),
         }
+    }
+
+    /// The discriminant byte at offset 0 of the `#[repr(u8)]` layout, as compiled code reads it.
+    #[inline]
+    pub fn tag(&self) -> u8 {
+        unsafe { *(self as *const Value as *const u8) }
     }
 
     pub fn effective_type_name(&self) -> String {

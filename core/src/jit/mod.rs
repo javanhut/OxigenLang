@@ -158,21 +158,6 @@ impl JitEngine {
         }
     }
 
-    /// Invalidates every GetGlobal IC caching `name` by bumping its version cell.
-    /// No-op before first compilation, for names no IC ever cached, and in non-JIT
-    /// builds.
-    #[cfg(feature = "jit")]
-    #[inline]
-    pub(crate) fn bump_global_version(&mut self, name: &str) {
-        if let Some(inner) = self.inner.as_mut() {
-            inner.bump_global_version(name);
-        }
-    }
-
-    #[cfg(not(feature = "jit"))]
-    #[inline]
-    pub(crate) fn bump_global_version(&mut self, _name: &str) {}
-
     /// Empties every method-call and method-lookup IC. No-op before first
     /// compilation and in non-JIT builds.
     #[cfg(feature = "jit")]
@@ -185,13 +170,6 @@ impl JitEngine {
     #[cfg(not(feature = "jit"))]
     #[inline]
     pub(crate) fn invalidate_method_caches(&mut self) {}
-
-    /// Stable per-name version cell pointer for the GetGlobal IC miss helper. Only
-    /// callable from compiled code.
-    #[cfg(feature = "jit")]
-    pub(crate) fn global_version_cell(&mut self, name: &str) -> *mut u64 {
-        self.inner().global_version_cell(name)
-    }
 
     /// Lowers the hot-threshold. Clamped to at least 1.
     pub fn set_threshold(&mut self, t: u32) {

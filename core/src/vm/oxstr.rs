@@ -34,6 +34,17 @@ pub struct OxStr {
 }
 
 impl OxStr {
+    /// Byte offset, from the pointer an `OxStr` holds, of its reference count.
+    #[cfg(feature = "jit")]
+    pub(crate) const STRONG_OFFSET: i32 = std::mem::offset_of!(Header, strong) as i32;
+    /// Byte offset, from the pointer an `OxStr` holds, of the word holding the
+    /// byte length with [`OxStr::ASCII_FLAG`].
+    #[cfg(feature = "jit")]
+    pub(crate) const META_OFFSET: i32 = std::mem::offset_of!(Header, meta) as i32;
+    /// The meta-word bit set when every byte is ASCII; the rest of the word is the byte length.
+    #[cfg(feature = "jit")]
+    pub(crate) const ASCII_FLAG: u64 = ASCII_BIT as u64;
+
     fn layout(len: usize) -> Layout {
         Layout::from_size_align(DATA_OFFSET + len, std::mem::align_of::<Header>())
             .expect("string length overflows the address space")

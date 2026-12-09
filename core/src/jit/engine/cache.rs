@@ -4,32 +4,7 @@
 
 #![cfg(feature = "jit")]
 
-use crate::vm::value::{ObjClosure, ObjStructDef, Value};
-
-/// Per-call-site GetGlobal cache. `version` tracks the per-name version
-/// cell (owned by `JitInner::global_version_cells`) at the time the entry
-/// was populated; a mismatch means this global has been reassigned and the
-/// cached `value` is stale.
-///
-/// `version_cell` starts pointing at `GLOBAL_VERSION_SENTINEL` and `version`
-/// starts at `u64::MAX`, so the first probe always misses; the miss path
-/// repoints it at the real per-name cell.
-#[repr(C)]
-pub(crate) struct GlobalCacheEntry {
-    pub version: u64,
-    pub value: Value,
-    pub version_cell: *const u64,
-}
-
-impl GlobalCacheEntry {
-    /// Byte offset of `version_cell`, loaded from emitted IR. (`version`
-    /// is at 0 and `value` at 8.)
-    pub(crate) const OFFSET_VERSION_CELL: i32 =
-        std::mem::offset_of!(GlobalCacheEntry, version_cell) as i32;
-}
-
-/// See `GlobalCacheEntry::version_cell`.
-pub(crate) static GLOBAL_VERSION_SENTINEL: u64 = 0;
+use crate::vm::value::{ObjClosure, ObjStructDef};
 
 /// Per-call-site Call cache — readable from Cranelift IR.
 ///

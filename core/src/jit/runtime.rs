@@ -356,6 +356,82 @@ pub unsafe extern "C" fn jit_op_iter_get(vm: *mut VM) -> u32 {
     }
 }
 
+/// `jit_iter_next` mode bit: the loop is `each k, v` (`IterEntry`).
+pub(crate) const ITER_NEXT_ENTRY: u32 = 1;
+/// `jit_iter_next` mode bit: the index is read from local `index_slot`, not `index`.
+pub(crate) const ITER_NEXT_INDEX_IN_SLOT: u32 = 2;
+
+/// The header of an `each` loop over the local at `iter_slot`, reading the
+/// iterable in place. The position is `index`, or the local at `index_slot`
+/// under [`ITER_NEXT_INDEX_IN_SLOT`].
+///
+/// While the position is in range, pushes the element (the key then the
+/// value under [`ITER_NEXT_ENTRY`]) and returns 0. Once it is not, pushes
+/// `false` and returns 2, the stack the unfused header leaves at the loop
+/// exit. Returns 1 with the error stashed when the value can't be iterated.
+pub unsafe extern "C" fn jit_iter_next(
+    vm: *mut VM,
+    iter_slot: u32,
+    index_slot: u32,
+    index: i64,
+    mode: u32,
+) -> u32 {
+    let vm = unsafe { &mut *vm };
+    vm.jit.bump_helper(HelperCounter::IterNext);
+    vm.sync_stack_from_view();
+    let base = vm.current_slot_offset();
+    let index = if mode & ITER_NEXT_INDEX_IN_SLOT != 0 {
+        match vm.stack_slot(base + index_slot as usize) {
+            Value::Integer(i) => *i,
+            _ => {
+                let e = vm.runtime_error("index must be integer");
+                vm.jit.stash_error(e);
+                return 1;
+            }
+        }
+    } else {
+        index
+    };
+    let iterable = vm.stack_slot(base + iter_slot as usize);
+    let step = if mode & ITER_NEXT_ENTRY == 0
+        && let Value::Array(items) = iterable
+        && let Ok(i) = usize::try_from(index)
+    {
+        Ok(items.borrow().get(i).cloned().map(|v| (None, v)))
+    } else {
+        let position = Value::Integer(index);
+        match vm.iter_len(iterable) {
+            Ok(len) if len > index => {
+                if mode & ITER_NEXT_ENTRY != 0 {
+                    vm.iter_entry(iterable, &position)
+                        .map(|(k, v)| Some((Some(k), v)))
+                } else {
+                    vm.iter_get(iterable, &position).map(|v| Some((None, v)))
+                }
+            }
+            Ok(_) => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+    match step {
+        Ok(Some((key, value))) => {
+            if let Some(key) = key {
+                vm.push(key);
+            }
+            vm.push(value);
+            0
+        }
+        Ok(None) => {
+            vm.push(Value::Boolean(false));
+            2
+        }
+        Err(e) => {
+            vm.jit.stash_error(e);
+            1
+        }
+    }
+}
+
 /// `each k, v` step: pops index+iterable, pushes key then value.
 /// `[it, idx] -> [key, val]`. Mirrors `IterEntry` via `VM::iter_entry`.
 pub unsafe extern "C" fn jit_op_iter_entry(vm: *mut VM) -> u32 {
@@ -878,51 +954,6 @@ pub unsafe extern "C" fn jit_get_global(vm: *mut VM, name_idx: u32) -> u32 {
     vm.sync_stack_from_view();
     match vm.handle_get_global(name_idx as u16) {
         Ok(()) => 0,
-        Err(e) => {
-            vm.jit.stash_error(e);
-            1
-        }
-    }
-}
-
-/// GetGlobal with a per-call-site inline cache. When the cache's recorded
-/// `globals_version` matches the VM's current version, pushes a clone of the
-/// cached value; otherwise performs the generic lookup and repopulates the
-/// cache.
-///
-/// `cache_ptr` is allocated by `JitInner::alloc_global_cache()`.
-pub unsafe extern "C" fn jit_get_global_ic(
-    vm: *mut VM,
-    cache_ptr: *mut super::engine::GlobalCacheEntry,
-    name_idx: u32,
-) -> u32 {
-    let vm = unsafe { &mut *vm };
-    vm.jit.bump_helper(HelperCounter::GetGlobalIc);
-    vm.sync_stack_from_view();
-    let cache = unsafe { &mut *cache_ptr };
-    if vm.has_active_module_globals() {
-        return match vm.handle_get_global(name_idx as u16) {
-            Ok(()) => 0,
-            Err(e) => {
-                vm.jit.stash_error(e);
-                1
-            }
-        };
-    }
-    if cache.version == unsafe { *cache.version_cell } {
-        vm.push(cache.value.clone());
-        return 0;
-    }
-    match vm.handle_get_global(name_idx as u16) {
-        Ok(()) => {
-            cache.value = vm.peek(0).clone();
-            if let Ok(name) = vm.name_constant(name_idx as u16) {
-                let cell = vm.jit.global_version_cell(name.as_str());
-                cache.version_cell = cell;
-                cache.version = unsafe { *cell };
-            }
-            0
-        }
         Err(e) => {
             vm.jit.stash_error(e);
             1
@@ -1538,8 +1569,17 @@ pub unsafe extern "C" fn jit_op_call_miss(
     let cache = unsafe { &mut *cache_ptr };
     let ac = arg_count as usize;
 
-    let before_depth = vm.frames_len();
     let callee_idx = vm.stack_len() - 1 - ac;
+    if let Value::Builtin(func) = *vm.stack_at(callee_idx) {
+        return match vm.call_builtin(func, ac) {
+            Ok(()) => 0,
+            Err(e) => {
+                vm.jit.stash_error(e);
+                1
+            }
+        };
+    }
+    let before_depth = vm.frames_len();
     let callee_candidate = vm.stack_at(callee_idx).as_closure().map(Rc::clone);
 
     let call_result = match vm.call_closure_from_stack(ac) {

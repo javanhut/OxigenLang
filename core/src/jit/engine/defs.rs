@@ -18,6 +18,12 @@ pub(super) fn vm_stack_view_len_offset() -> i32 {
     (VM::stack_view_offset() + StackView::OFFSET_LEN as usize) as i32
 }
 
+/// Byte offset of the tag of `VM`'s global table from the base of `VM`.
+#[inline(always)]
+pub(super) fn vm_globals_tag_offset() -> i32 {
+    VM::globals_tag_offset() as i32
+}
+
 /// Byte offset of `limits_armed` from the base of `VM`.
 #[inline(always)]
 pub(super) fn vm_limits_armed_offset() -> i32 {
