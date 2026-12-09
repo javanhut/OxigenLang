@@ -5,6 +5,7 @@ introduce array
     expect(array.product([1, 2, 3, 4])).eq(24)
     expect(array.sum([])).eq(0)
     expect(array.product([])).eq(1)
+    expect(array.product([vec2(2, 3), vec2(4, 5)])).eq(vec2(8, 15))
 }
 
 <test>("min and max") {

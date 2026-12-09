@@ -6671,3 +6671,61 @@ fn emit_inline_set_local(
 
     builder.switch_to_block(cont_block);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Compiles `source` and returns the first anonymous function nested in
+    /// its constant pools.
+    fn anonymous_function(source: &str) -> Function {
+        use crate::compiler::Compiler;
+        use crate::lexer::Lexer;
+        use crate::parser::Parser;
+
+        fn find(func: &Function) -> Option<Function> {
+            func.chunk.constants.iter().find_map(|c| {
+                let cl = c.as_closure()?;
+                if cl.function.name.is_none() {
+                    Some((*cl.function).clone())
+                } else {
+                    find(&cl.function)
+                }
+            })
+        }
+
+        let lexer = Lexer::new(source);
+        let mut parser = Parser::new(lexer, source);
+        let program = parser.parse_program();
+        assert!(parser.errors().is_empty(), "{}", parser.format_errors());
+        let top = Compiler::new().compile(&program).expect("compile");
+        find(&top).expect("anonymous function in constant pool")
+    }
+
+    #[test]
+    fn upvalue_add_closures_are_inline_candidates() {
+        for source in [
+            "fun mk(n <int>) { fun(x) { n + x } }",
+            "fun mk(n <int>) { fun(x) <int> { n + x } }",
+            "fun mk(n <int>) { fun(x <int>) <int> { n + x } }",
+        ] {
+            assert!(
+                detect_inline_closure_upvalue_add(&anonymous_function(source)).is_some(),
+                "not inlined: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_int_parameter_or_return_is_not_inlined() {
+        for source in [
+            "fun mk(n <int>) { fun(x <float>) { n + x } }",
+            "fun mk(n <int>) { fun(x) <float> { n + x } }",
+        ] {
+            assert!(
+                detect_inline_closure_upvalue_add(&anonymous_function(source)).is_none(),
+                "inlined: {source}"
+            );
+        }
+    }
+}

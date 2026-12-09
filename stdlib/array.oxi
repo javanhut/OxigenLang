@@ -92,7 +92,7 @@ fun sum(arr <array>) <int> || <float> {
     total
 }
 
-fun product(arr <array>) <int> || <float> {
+fun product(arr <array>) <generic> {
     total <generic> := 1
     each x in arr {
         total = total * x

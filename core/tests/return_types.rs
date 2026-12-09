@@ -269,7 +269,7 @@ fn typed_closure_inlines_and_still_checks_other_arguments() {
         "900",
     );
     assert_all_fail(
-        "fun mk(n <int>) { fun(x <int> || <float>) <int> { n + x } }\nf := mk(3)\ni <int>\nrepeat when i < 300 {\n    f(i)\n    i++\n}\nf(1.5)",
+        "fun mk(n <int>) { fun(x) <int> { n + x } }\nf := mk(3)\ni <int>\nrepeat when i < 300 {\n    f(option { i < 299 -> i, 1.5 })\n    i++\n}",
         "return type mismatch in anonymous function: expected INTEGER, got FLOAT",
     );
 }
