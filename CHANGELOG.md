@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.4
 
 ### Fixed: return types no longer slow down the JIT
 
@@ -85,6 +85,8 @@ A missing map key is an error for `++`, `--` and the compound operators, since
 there is no value to update: `key "x" not found in map`, with a hint to assign
 it first. Reading a missing key with `m["x"]` still returns `None`.
 
+## 0.2.3
+
 ### Added: return types on functions
 
 A function can declare what it returns with the same angle form its
@@ -132,6 +134,40 @@ The network, running programs and C libraries are still unavailable in a
 browser, and say so. The site, playground included, is rebuilt from `main` on
 every push, and the playground shows the commit it was built from.
 
+### Added: the `matrix` module
+
+`matrix.Matrix(row_size, col_size)` holds a matrix's size, and its methods
+build a new `Matrix` of that size each time, so calls chain: `init(value?)`,
+`zeros_matrix`, `ones_matrix`, `zeros`, `ones`, `random_matrix(value)`,
+`randomized_matrix("int" | "float")` and `rand_int`. `init(arr)` gives a
+`Matrix` holding those values. Every `Matrix` has the transformations
+`to_array`, `shape`, `transpose`, `flatten`, `reshape`, `scale`, `get_row`,
+`get_col`, `diagonal`, `trace`, `determinant` and `inverse`, and the module
+functions are `identity`, `add`, `subtract`, `multiply` (element by element)
+and `dot_product` (the matrix product). `print_matrix` prints an array of
+rows or a `Matrix`, one row per line.
+
+### Changed
+
+- A struct can be built through its module's namespace: after
+  `introduce parse_args`, `parse_args.Parser()` works. It used to fail with
+  *struct 'Parser' is not defined in this scope* unless the struct was also
+  imported by name.
+- The brace form works through a module too: `shapes.Pt { x: 1, y: 2 }`.
+- A loop or `unless` with an empty body, `each x in items {}` or
+  `repeat unless b.ok {}`, parses. The `{}` used to be read as an empty struct
+  literal, which failed with *expected LBrace*.
+- Type annotations can name a struct or enum through its module:
+  `p <parse_args.Parser>`, `fun f(r <api.Res>)`. A declaration like
+  `x <random.rand_int>` is refused with *random.rand_int is a function, not a
+  struct*.
+- `p <make>`, where `make` is a function, is an error: *make is a function,
+  not a struct*. It used to call `make()` and bind the result. `l <Light>` on
+  an enum now says *Light is an enum, not a struct* instead of *cannot call
+  ENUM_DEF*.
+
+## 0.2.2
+
 ### Added: adding, removing and searching in collections
 
 Arrays, maps and sets now share one set of builtins, all of which change the
@@ -156,41 +192,14 @@ A new `sets` module does set algebra: `union`, `intersection`, `difference`,
 `symmetric_difference`, `is_subset`, `is_superset`, `is_disjoint`,
 `to_array`, `filter` and `map`.
 
-### Added: the `matrix` module
-
-`matrix.Matrix(row_size, col_size)` holds a matrix's size, and its methods
-build a new `Matrix` of that size each time, so calls chain: `init(value?)`,
-`zeros_matrix`, `ones_matrix`, `zeros`, `ones`, `random_matrix(value)`,
-`randomized_matrix("int" | "float")` and `rand_int`. `init(arr)` gives a
-`Matrix` holding those values. Every `Matrix` has the transformations
-`to_array`, `shape`, `transpose`, `flatten`, `reshape`, `scale`, `get_row`,
-`get_col`, `diagonal`, `trace`, `determinant` and `inverse`, and the module
-functions are `identity`, `add`, `subtract`, `multiply` (element by element)
-and `dot_product` (the matrix product). `print_matrix` prints an array of
-rows or a `Matrix`, one row per line.
-
 ### Changed
 
 - `insert(set, value, extra)` is an error. It used to need the third argument
   and ignore it; write `insert(set, value)` or `push(set, value)`.
 - The docs for `insert` and `remove` said they returned a new map. They have
   always changed the map in place, and the docs now say so.
-- A struct can be built through its module's namespace: after
-  `introduce parse_args`, `parse_args.Parser()` works. It used to fail with
-  *struct 'Parser' is not defined in this scope* unless the struct was also
-  imported by name.
-- The brace form works through a module too: `shapes.Pt { x: 1, y: 2 }`.
-- A loop or `unless` with an empty body, `each x in items {}` or
-  `repeat unless b.ok {}`, parses. The `{}` used to be read as an empty struct
-  literal, which failed with *expected LBrace*.
-- Type annotations can name a struct or enum through its module:
-  `p <parse_args.Parser>`, `fun f(r <api.Res>)`. A declaration like
-  `x <random.rand_int>` is refused with *random.rand_int is a function, not a
-  struct*.
-- `p <make>`, where `make` is a function, is an error: *make is a function,
-  not a struct*. It used to call `make()` and bind the result. `l <Light>` on
-  an enum now says *Light is an enum, not a struct* instead of *cannot call
-  ENUM_DEF*.
+
+## 0.2.1
 
 ### Added: background processes, signals and channels
 
