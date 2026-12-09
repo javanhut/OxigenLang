@@ -377,7 +377,7 @@ fn builtin_len(args: &[Value]) -> Value {
         return Value::Error(rc_str("len() takes exactly 1 argument"));
     }
     match args[0].repr() {
-        ValueRepr::String(s) => Value::Integer(s.chars().count() as i64),
+        ValueRepr::String(s) => Value::Integer(s.char_len() as i64),
         ValueRepr::Array(a) => Value::Integer(a.borrow().len() as i64),
         ValueRepr::Tuple(t) => Value::Integer(t.len() as i64),
         ValueRepr::Map(m) => Value::Integer(m.borrow().len() as i64),
@@ -446,7 +446,7 @@ fn elements_of(v: &Value, func: &str) -> Result<Vec<Value>, Value> {
     match v.repr() {
         ValueRepr::Array(a) => Ok(a.borrow().to_vec()),
         ValueRepr::Tuple(t) => Ok(t.to_vec()),
-        ValueRepr::Set(s) => Ok(s.borrow().items().to_vec()),
+        ValueRepr::Set(s) => Ok(s.borrow().iter().cloned().collect()),
         _ => Err(Value::Error(rc_str(format!(
             "{func}() needs an array, tuple or set of items, got {}",
             v.type_name()
@@ -580,7 +580,7 @@ fn builtin_extend(args: &[Value]) -> Value {
                     args[1].type_name()
                 )));
             };
-            let entries = other.borrow().entries().to_vec();
+            let entries: Vec<(Value, Value)> = other.borrow().iter().cloned().collect();
             let mut m = m.borrow_mut();
             for (k, v) in entries {
                 m.insert(k, v);
@@ -645,8 +645,43 @@ fn builtin_str(args: &[Value]) -> Value {
         return Value::Error(rc_str("str() takes exactly 1 argument"));
     }
     match args[0].repr() {
-        ValueRepr::Char(c) => Value::String(rc_str(c.to_string())),
+        ValueRepr::Char(c) => Value::String(crate::vm::value::OxStr::from_char(c)),
+        ValueRepr::Integer(n) => Value::String(int_to_str(n)),
+        ValueRepr::String(s) => Value::String(s.clone()),
         _ => Value::String(rc_str(format!("{}", args[0]))),
+    }
+}
+
+/// `n` in decimal, formatted on the stack and copied once into the string.
+fn int_to_str(n: i64) -> crate::vm::value::OxStr {
+    use std::fmt::Write;
+
+    struct Digits {
+        bytes: [u8; 20],
+        len: usize,
+    }
+
+    impl Write for Digits {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let end = self.len + s.len();
+            self.bytes
+                .get_mut(self.len..end)
+                .ok_or(std::fmt::Error)?
+                .copy_from_slice(s.as_bytes());
+            self.len = end;
+            Ok(())
+        }
+    }
+
+    let mut digits = Digits {
+        bytes: [0; 20],
+        len: 0,
+    };
+    match write!(digits, "{n}") {
+        Ok(()) => crate::vm::value::OxStr::new(
+            std::str::from_utf8(&digits.bytes[..digits.len]).expect("decimal digits are ASCII"),
+        ),
+        Err(_) => rc_str(n.to_string()),
     }
 }
 
@@ -868,7 +903,7 @@ fn builtin_insert(args: &[Value]) -> Value {
 
 /// `Some(error)` as a `Value::Error` when `v` cannot be a map key or set element.
 fn non_hashable_key_error(v: &Value, what: &str) -> Option<Value> {
-    if v.try_hash_key().is_some() {
+    if v.is_hashable() {
         return None;
     }
     Some(Value::Error(rc_str(format!(
@@ -1431,12 +1466,12 @@ fn builtin_powf(args: &[Value]) -> Value {
     binary_f64(args, "__powf", f64::powf)
 }
 
-fn vm_hard_err(msg: impl Into<String>) -> Value {
+fn vm_hard_err(msg: impl AsRef<str>) -> Value {
     Value::Error(rc_str(msg))
 }
 
 /// A catchable (Error || Value) error for recoverable failures.
-fn vm_soft_err(msg: impl Into<String>, tag: &str) -> Value {
+fn vm_soft_err(msg: impl AsRef<str>, tag: &str) -> Value {
     Value::ErrorValue(Rc::new(ErrorValueData {
         msg: rc_str(msg),
         tag: Some(rc_str(tag)),
@@ -1517,7 +1552,7 @@ fn builtin_regex_replace(args: &[Value]) -> Value {
         vm_str_arg(&args[2]),
     ) {
         (Some(pat), Some(text), Some(rep)) => match vm_compile_re(pat, "__regex_replace") {
-            Ok(re) => Value::String(rc_str(re.replace_all(text, rep).into_owned())),
+            Ok(re) => Value::String(rc_str(re.replace_all(text, rep))),
             Err(e) => e,
         },
         _ => vm_hard_err("__regex_replace: expected (pattern, text, replacement) strings"),
@@ -1656,7 +1691,7 @@ fn builtin_hex_decode(args: &[Value]) -> Value {
 
 fn builtin_url_encode(args: &[Value]) -> Value {
     match args.first().and_then(vm_str_arg) {
-        Some(s) if args.len() == 1 => Value::String(rc_str(urlencoding::encode(s).into_owned())),
+        Some(s) if args.len() == 1 => Value::String(rc_str(urlencoding::encode(s))),
         _ => vm_hard_err("__url_encode: expected 1 string argument"),
     }
 }
@@ -1664,7 +1699,7 @@ fn builtin_url_encode(args: &[Value]) -> Value {
 fn builtin_url_decode(args: &[Value]) -> Value {
     match args.first().and_then(vm_str_arg) {
         Some(s) if args.len() == 1 => match urlencoding::decode(s) {
-            Ok(text) => Value::String(rc_str(text.into_owned())),
+            Ok(text) => Value::String(rc_str(&text)),
             Err(e) => vm_soft_err(format!("invalid url encoding: {}", e), "encoding"),
         },
         _ => vm_hard_err("__url_decode: expected 1 string argument"),
@@ -3379,5 +3414,17 @@ fn builtin_net_udp_receive(args: &[Value]) -> Value {
             vec![Value::String(rc_str(data)), Value::String(rc_str(addr))].into(),
         )),
         Err(e) => Value::Error(rc_str(e)),
+    }
+}
+
+#[cfg(test)]
+mod int_to_str_tests {
+    use super::int_to_str;
+
+    #[test]
+    fn matches_display_at_the_edges() {
+        for n in [0, 7, -7, 10, -10, 1234567890, i64::MAX, i64::MIN] {
+            assert_eq!(int_to_str(n).as_str(), n.to_string());
+        }
     }
 }

@@ -1,0 +1,19 @@
+fun churn(n <int>) <int> {
+    m <map>
+    i <int> := 0
+    repeat when i < n {
+        m[str(i)] = i
+        i = i + 1
+    }
+    i = 0
+    repeat when i < n {
+        option {
+            i % 2 == 0 -> {
+                remove(m, str(i))
+            }
+        }
+        i = i + 1
+    }
+    len(m)
+}
+println(churn(1000000))

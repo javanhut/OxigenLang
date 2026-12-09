@@ -25,6 +25,7 @@ pub(super) struct HelperIds {
     pub build_array: FuncId,
     pub index_fast_array_int: FuncId,
     pub iter_len: FuncId,
+    pub iter_prep: FuncId,
     pub iter_get: FuncId,
     pub iter_entry: FuncId,
     pub index_assign: FuncId,
@@ -123,6 +124,7 @@ pub(super) struct HelperRefs {
     pub build_array: FuncRef,
     pub index_fast_array_int: FuncRef,
     pub iter_len: FuncRef,
+    pub iter_prep: FuncRef,
     pub iter_get: FuncRef,
     pub iter_entry: FuncRef,
     pub index_assign: FuncRef,
@@ -227,6 +229,7 @@ pub(super) fn register_helpers(builder: &mut JITBuilder) {
         runtime::jit_op_index_fast_array_int
     );
     reg!("jit_op_iter_len", runtime::jit_op_iter_len);
+    reg!("jit_op_iter_prep", runtime::jit_op_iter_prep);
     reg!("jit_op_iter_get", runtime::jit_op_iter_get);
     reg!("jit_op_iter_entry", runtime::jit_op_iter_entry);
     reg!("jit_op_index_assign", runtime::jit_op_index_assign);
@@ -486,6 +489,7 @@ pub(super) fn declare_helpers(module: &mut JITModule) -> HelperIds {
         build_array: decl(module, "jit_build_array", &sig_vm_u32),
         index_fast_array_int: decl(module, "jit_op_index_fast_array_int", &sig_vm_to_u32),
         iter_len: decl(module, "jit_op_iter_len", &sig_vm_to_u32),
+        iter_prep: decl(module, "jit_op_iter_prep", &sig_vm_to_u32),
         iter_get: decl(module, "jit_op_iter_get", &sig_vm_to_u32),
         iter_entry: decl(module, "jit_op_iter_entry", &sig_vm_to_u32),
         index_assign: decl(module, "jit_op_index_assign", &sig_vm_to_u32),
@@ -584,6 +588,7 @@ pub(super) fn declare_helper_refs(
         build_array: r(ids.build_array),
         index_fast_array_int: r(ids.index_fast_array_int),
         iter_len: r(ids.iter_len),
+        iter_prep: r(ids.iter_prep),
         iter_get: r(ids.iter_get),
         iter_entry: r(ids.iter_entry),
         index_assign: r(ids.index_assign),

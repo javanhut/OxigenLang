@@ -235,6 +235,11 @@ pub enum OpCode {
     /// u16 type_name constant. Emitted right before each `Return` of a
     /// function that declares one.
     CheckReturn,
+    /// Ready an `each` loop's iterable. Operand: none. Stack:
+    /// `[iterable] -> [iterable]`. A string with non-ASCII characters
+    /// becomes a tuple of its characters, so each step is O(1); every other
+    /// value passes through unchanged.
+    IterPrep,
 }
 
 /// Canonical byte layout of an instruction's operands.
@@ -312,7 +317,7 @@ pub(crate) struct OpInfo {
 impl OpCode {
     /// Convert a raw byte to an OpCode. Returns None for invalid bytes.
     pub fn from_byte(byte: u8) -> Option<OpCode> {
-        if byte <= OpCode::CheckReturn as u8 {
+        if byte <= OpCode::IterPrep as u8 {
             Some(unsafe { std::mem::transmute::<u8, OpCode>(byte) })
         } else {
             None
@@ -362,6 +367,7 @@ impl OpCode {
             | OpCode::Lock
             | OpCode::IndexAssign
             | OpCode::IterLen
+            | OpCode::IterPrep
             | OpCode::IterGet
             | OpCode::IterEntry
             | OpCode::ValueConstruct
@@ -496,7 +502,7 @@ impl OpCode {
                 pushes: 1,
                 peeks: 0,
             },
-            IterLen => StackEffect::Fixed {
+            IterLen | IterPrep => StackEffect::Fixed {
                 pops: 1,
                 pushes: 1,
                 peeks: 0,
@@ -612,6 +618,7 @@ impl OpCode {
                 | Guard
                 | Fail
                 | IterLen
+                | IterPrep
                 | IterGet
                 | IterEntry
                 | Unpack
@@ -679,6 +686,7 @@ impl OpCode {
                 | Lock
                 | IndexAssign
                 | IterLen
+                | IterPrep
                 | IterGet
                 | IterEntry
                 | TypeWrap
@@ -980,7 +988,7 @@ mod tests {
 
     #[test]
     fn every_opcode_has_canonical_metadata() {
-        for byte in 0..=OpCode::RangeLimit as u8 {
+        for byte in 0..=OpCode::IterPrep as u8 {
             let op = OpCode::from_byte(byte).expect("contiguous opcode discriminants");
             let info = op.info();
             assert_eq!(op.fixed_len(), info.operands.fixed_instruction_len());

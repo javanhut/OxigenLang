@@ -280,6 +280,16 @@ pub unsafe extern "C" fn jit_op_iter_len(vm: *mut VM) -> u32 {
     }
 }
 
+/// `each`-loop setup: `[it] -> [it]`, with a non-ASCII string turned into a
+/// tuple of its characters. Mirrors the `IterPrep` interpreter arm.
+pub unsafe extern "C" fn jit_op_iter_prep(vm: *mut VM) -> u32 {
+    let vm = unsafe { &mut *vm };
+    vm.sync_stack_from_view();
+    let iterable = vm.pop();
+    vm.push(crate::vm::iter_prep(iterable));
+    0
+}
+
 /// `lock`: `[value] -> [locked copy]`. Mirrors the `Lock` interpreter arm.
 pub unsafe extern "C" fn jit_op_lock(vm: *mut VM) -> u32 {
     let vm = unsafe { &mut *vm };
@@ -530,8 +540,8 @@ pub unsafe extern "C" fn jit_struct_field_add_const(
     if let Some(inst) = self_val.as_struct_instance() {
         let field_name = vm.current_constant(field_idx as u16);
         if let Some(fname) = field_name.as_string()
-            && let Some(&idx) = inst.layout.indices.get(fname.as_ref())
-            && (!inst.layout.slots[idx].2 || vm.hidden_field_access_allowed(inst))
+            && let Some(&idx) = inst.layout().indices.get(fname.as_ref())
+            && (!inst.layout().slots[idx].2 || vm.hidden_field_access_allowed(inst))
             && !inst.locked.get()
         {
             unsafe {
@@ -618,8 +628,8 @@ pub unsafe extern "C" fn jit_struct_field_add_local(
     if let (Some(inst), Some(rhs)) = (self_val.as_struct_instance(), rhs_val.as_integer()) {
         let field_name = vm.current_constant(field_idx as u16);
         if let Some(fname) = field_name.as_string()
-            && let Some(&idx) = inst.layout.indices.get(fname.as_ref())
-            && (!inst.layout.slots[idx].2 || vm.hidden_field_access_allowed(inst))
+            && let Some(&idx) = inst.layout().indices.get(fname.as_ref())
+            && (!inst.layout().slots[idx].2 || vm.hidden_field_access_allowed(inst))
             && !inst.locked.get()
         {
             unsafe {
@@ -1186,10 +1196,10 @@ pub unsafe extern "C" fn jit_op_get_field_ic_miss(
         };
         cache.struct_def_raw = def_raw;
         cache.struct_def = Some(Rc::clone(&inst.def));
-        if let Some(&idx) = inst.layout.indices.get(fname.as_ref()) {
+        if let Some(&idx) = inst.layout().indices.get(fname.as_ref()) {
             cache.field_index = idx as u32;
             cache.kind = super::engine::FieldCacheKind::InstanceField;
-        } else if let Ok(method) = vm.find_struct_method(&inst.struct_name, &fname)
+        } else if let Ok(method) = vm.find_struct_method(inst.struct_name(), &fname)
             && let Some(closure) = method.as_closure().cloned()
         {
             let closure_raw: *const crate::vm::value::ObjClosure = unsafe {
@@ -1239,7 +1249,7 @@ pub unsafe extern "C" fn jit_op_set_field_ic_miss(
         return 0;
     };
     if let Some(inst) = object.as_struct_instance()
-        && let Some(&idx) = inst.layout.indices.get(fname.as_ref())
+        && let Some(&idx) = inst.layout().indices.get(fname.as_ref())
     {
         let def_raw: *const crate::vm::value::ObjStructDef = unsafe {
             *(&inst.def as *const Rc<crate::vm::value::ObjStructDef>
@@ -1363,7 +1373,7 @@ pub unsafe extern "C" fn jit_op_method_call_ic(
                 };
                 if closure.function.arity == expected_arity
                     && let Some(inst) = vm.stack_at(instance_idx).as_struct_instance()
-                    && let Some(&layout_idx) = inst.layout.indices.get(info.field_name.as_ref())
+                    && let Some(&layout_idx) = inst.layout().indices.get(info.field_name.as_ref())
                 {
                     cache.inline_kind = info.kind;
                     cache.inline_field_index = layout_idx as u32;

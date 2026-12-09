@@ -897,12 +897,16 @@ impl JitInner {
                             emit_early_exit_on_err(&mut builder, exit_block, status);
                             ip += 1;
                         }
-                        OpCode::IterLen | OpCode::IterGet | OpCode::IterEntry => {
+                        OpCode::IterLen
+                        | OpCode::IterPrep
+                        | OpCode::IterGet
+                        | OpCode::IterEntry => {
                             if !virt_stack.is_empty() {
                                 virt_stack.flush_to_memory(&mut builder, vm_val);
                             }
                             let func = match op {
                                 OpCode::IterLen => refs.iter_len,
+                                OpCode::IterPrep => refs.iter_prep,
                                 OpCode::IterGet => refs.iter_get,
                                 _ => refs.iter_entry,
                             };
@@ -4175,7 +4179,7 @@ pub(crate) fn detect_inline_closure_upvalue_add(func: &Function) -> Option<u16> 
 #[derive(Debug)]
 pub(crate) struct DetectedInlineMethod {
     pub kind: MethodInlineKind,
-    pub field_name: std::rc::Rc<String>,
+    pub field_name: crate::vm::value::OxStr,
     pub addend: i64,
 }
 
@@ -4206,7 +4210,7 @@ pub(crate) fn detect_inline_method_info(func: &Function) -> Option<DetectedInlin
     }
 
     let field_name_val = func.chunk.constants.get(m.field_idx as usize)?;
-    let field_name: std::rc::Rc<String> = std::rc::Rc::clone(field_name_val.as_string()?);
+    let field_name: crate::vm::value::OxStr = field_name_val.as_string()?.clone();
 
     match m.shape {
         StructFieldAddShape::Const { addend } => {

@@ -34,7 +34,7 @@ fn procs() -> MutexGuard<'static, HashMap<u64, Arc<Proc>>> {
     lock(PROCS.get_or_init(Default::default))
 }
 
-fn err(msg: impl Into<String>) -> Value {
+fn err(msg: impl AsRef<str>) -> Value {
     Value::Error(rc_str(msg))
 }
 

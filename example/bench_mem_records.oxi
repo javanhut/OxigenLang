@@ -1,0 +1,22 @@
+struct Point {
+    x <int>
+    y <int>
+}
+
+enum Shape {
+    Circle(r <int>)
+    Square(s <int>)
+}
+
+fun build(n <int>) <int> {
+    points <array>
+    shapes <array>
+    i <int> := 0
+    repeat when i < n {
+        push(points, Point(i, i * 2))
+        push(shapes, Shape.Circle(i))
+        i = i + 1
+    }
+    len(points) + len(shapes)
+}
+println(build(1000000))

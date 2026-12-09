@@ -4,7 +4,7 @@ pub mod collections;
 pub mod ffi;
 pub mod intern;
 pub mod limits;
-pub mod nanvalue;
+pub mod oxstr;
 pub mod value;
 pub mod vector;
 
@@ -871,9 +871,9 @@ impl VM {
 
     /// Read the name string at constant index `name_idx`. Returns an error if the
     /// constant is not a string.
-    pub(crate) fn name_constant(&self, name_idx: u16) -> Result<Rc<String>, VMError> {
+    pub(crate) fn name_constant(&self, name_idx: u16) -> Result<OxStr, VMError> {
         match self.current_constant(name_idx).repr() {
-            ValueRepr::String(s) => Ok(Rc::clone(s)),
+            ValueRepr::String(s) => Ok(s.clone()),
             _ => Err(self.runtime_error("invalid global name")),
         }
     }
@@ -1112,7 +1112,7 @@ impl VM {
         def: Rc<crate::vm::value::ObjStructDef>,
         flat: &[Value],
     ) -> Result<(), VMError> {
-        let struct_name_str = def.name.clone();
+        let struct_name_str: &str = &def.name;
         let layout = self.field_layout_of(&def)?;
         let mut field_vec: Vec<Value> = layout.slots.iter().map(|_| Value::None).collect();
 
@@ -1121,9 +1121,9 @@ impl VM {
             if let Some(fname) = pair[0].as_string() {
                 if let Some(&idx) = layout.indices.get(fname.as_ref()) {
                     if layout.slots[idx].2
-                        && self.active_closure_method_of().is_none_or(|owner| {
-                            !self.struct_chain_contains(&struct_name_str, owner)
-                        })
+                        && self
+                            .active_closure_method_of()
+                            .is_none_or(|owner| !self.struct_chain_contains(struct_name_str, owner))
                     {
                         return Err(self.runtime_error_hint(
                             &format!(
@@ -1134,7 +1134,7 @@ impl VM {
                         ));
                     }
                     field_vec[idx] = self.check_field_value(
-                        &struct_name_str,
+                        struct_name_str,
                         fname,
                         &layout.slots[idx].1,
                         pair[1].clone(),
@@ -1177,12 +1177,8 @@ impl VM {
             ));
         }
 
-        self.push(Value::StructInstance(Rc::new(ObjStructInstance::new(
-            struct_name_str,
-            field_vec,
-            layout,
-            def,
-        ))));
+        let instance = ObjStructInstance::new(field_vec, layout, Rc::clone(&def));
+        self.push(Value::StructInstance(Rc::new(instance)));
         Ok(())
     }
 
@@ -1337,15 +1333,15 @@ impl VM {
                 ))),
             },
             ValueRepr::StructInstance(inst) => {
-                if let Some(&idx) = inst.layout.indices.get(fname.as_ref()) {
-                    if inst.layout.slots[idx].2 && !self.hidden_field_access_allowed(inst) {
-                        return Err(self.hidden_field_error(fname, &inst.struct_name));
+                if let Some(&idx) = inst.layout().indices.get(fname.as_ref()) {
+                    if inst.layout().slots[idx].2 && !self.hidden_field_access_allowed(inst) {
+                        return Err(self.hidden_field_error(fname, inst.struct_name()));
                     }
                     return Ok(inst.get_field(idx));
                 }
                 let method_val = if let Some(def) = self
                     .globals
-                    .get(&inst.struct_name)
+                    .get(inst.struct_name())
                     .and_then(|v| v.as_struct_def())
                 {
                     let methods = def.methods.borrow();
@@ -1357,7 +1353,7 @@ impl VM {
                     Ok(method)
                 } else {
                     Err(self.runtime_error_hint(
-                        &format!("field '{}' not found on {}", fname, inst.struct_name),
+                        &format!("field '{}' not found on {}", fname, inst.struct_name()),
                         "check the struct definition for available fields and methods",
                     ))
                 }
@@ -1378,16 +1374,16 @@ impl VM {
                 }
             }
             ValueRepr::ErrorValue(data) => match fname.as_str() {
-                "msg" => Ok(Value::String(Rc::clone(&data.msg))),
+                "msg" => Ok(Value::String(data.msg.clone())),
                 "tag" => Ok(match &data.tag {
-                    Some(t) => Value::String(Rc::clone(t)),
+                    Some(t) => Value::String(t.clone()),
                     None => Value::None,
                 }),
                 _ => Err(self.runtime_error(&format!("ErrorValue has no field '{}'", fname))),
             },
             ValueRepr::Map(entries) => {
                 let entries = entries.borrow();
-                let key = Value::String(Rc::clone(fname));
+                let key = Value::String(fname.clone());
                 match entries.get(&key) {
                     Some(v) => Ok(v.clone()),
                     None => Err(self.runtime_error_hint(
@@ -1402,15 +1398,16 @@ impl VM {
                 let variant = def
                     .variants
                     .iter()
-                    .find(|v| v.name.as_str() == fname.as_ref());
+                    .enumerate()
+                    .find(|(_, v)| v.name.as_str() == fname.as_ref());
                 match variant {
-                    Some(v) => match &v.kind {
-                        crate::vm::value::VmEnumVariantKind::Unit(disc) => Ok(Value::EnumInstance(
-                            Rc::new(crate::vm::value::ObjEnumInstance {
-                                enum_name: def.name.clone(),
-                                variant_name: v.name.clone(),
-                                payload: crate::vm::value::VmEnumPayload::Unit(disc.clone()),
-                            }),
+                    Some((vi, v)) => match &v.kind {
+                        crate::vm::value::VmEnumVariantKind::Unit(_) => Ok(Value::EnumInstance(
+                            Rc::new(crate::vm::value::ObjEnumInstance::new(
+                                Rc::clone(def),
+                                vi,
+                                Vec::new(),
+                            )),
                         )),
                         crate::vm::value::VmEnumVariantKind::Tuple(_) => Err(self
                             .runtime_error_hint(
@@ -1434,57 +1431,38 @@ impl VM {
                 }
             }
             ValueRepr::EnumInstance(inst) => {
+                use crate::vm::value::{VmEnumPayload, VmEnumVariantKind};
                 let name = fname.as_str();
                 match name {
-                    "name" => Ok(Value::String(rc_str(inst.variant_name.as_str()))),
-                    "value" => match &inst.payload {
-                        crate::vm::value::VmEnumPayload::Unit(Some(v)) => Ok(v.clone()),
-                        crate::vm::value::VmEnumPayload::Unit(None) => Ok(Value::None),
+                    "name" => Ok(Value::String(rc_str(inst.variant_name()))),
+                    "value" => match inst.payload() {
+                        VmEnumPayload::Unit(v) => Ok(v.cloned().unwrap_or(Value::None)),
                         _ => Err(self.runtime_error(".value is only defined on unit variants")),
                     },
-                    other => match &inst.payload {
-                        crate::vm::value::VmEnumPayload::Tuple(items) => {
-                            let idx_opt = other.parse::<usize>().ok().or_else(|| {
-                                self.globals.get(&inst.enum_name).and_then(|gv| {
-                                    if let Some(def) = gv.as_enum_def() {
-                                        def.variants
-                                            .iter()
-                                            .find(|v| v.name == inst.variant_name)
-                                            .and_then(|v| match &v.kind {
-                                                crate::vm::value::VmEnumVariantKind::Tuple(
-                                                    names,
-                                                ) => names.iter().position(|n| n == other),
-                                                _ => None,
-                                            })
-                                    } else {
-                                        None
-                                    }
-                                })
-                            });
-                            match idx_opt.and_then(|i| items.get(i).cloned()) {
-                                Some(v) => Ok(v),
-                                None => Err(self.runtime_error(&format!(
-                                    "tuple variant {}.{} has no field '{}'",
-                                    inst.enum_name, inst.variant_name, other
-                                ))),
-                            }
+                    other => {
+                        let (kind, names) = match &inst.variant_def().kind {
+                            VmEnumVariantKind::Tuple(names) => ("tuple", names.as_slice()),
+                            VmEnumVariantKind::Struct(names) => ("struct", names.as_slice()),
+                            VmEnumVariantKind::Unit(_) => ("unit", &[][..]),
+                        };
+                        let idx = match kind {
+                            "tuple" => other
+                                .parse::<usize>()
+                                .ok()
+                                .or_else(|| names.iter().position(|n| n == other)),
+                            _ => names.iter().position(|n| n == other),
+                        };
+                        match idx.and_then(|i| inst.values().get(i)) {
+                            Some(v) => Ok(v.clone()),
+                            None => Err(self.runtime_error(&format!(
+                                "{} variant {}.{} has no field '{}'",
+                                kind,
+                                inst.enum_name(),
+                                inst.variant_name(),
+                                other
+                            ))),
                         }
-                        crate::vm::value::VmEnumPayload::Struct(fields) => {
-                            match fields.iter().find(|(k, _)| k == other) {
-                                Some((_, v)) => Ok(v.clone()),
-                                None => Err(self.runtime_error(&format!(
-                                    "struct variant {}.{} has no field '{}'",
-                                    inst.enum_name, inst.variant_name, other
-                                ))),
-                            }
-                        }
-                        crate::vm::value::VmEnumPayload::Unit(_) => {
-                            Err(self.runtime_error(&format!(
-                                "unit variant {}.{} has no field '{}'",
-                                inst.enum_name, inst.variant_name, other
-                            )))
-                        }
-                    },
+                    }
                 }
             }
             ValueRepr::Wrapped(inner) => match fname.as_str() {
@@ -1515,7 +1493,7 @@ impl VM {
         let Some(owner) = self.active_closure().function.method_of.as_deref() else {
             return false;
         };
-        self.struct_chain_contains(&inst.struct_name, owner)
+        self.struct_chain_contains(inst.struct_name(), owner)
     }
 
     /// `method_of` of the innermost activation, interpreted or JIT'd.
@@ -1583,24 +1561,24 @@ impl VM {
                 "build a new vector instead, e.g. v = vec2(5, v.y)",
             )),
             ValueRepr::StructInstance(inst) => {
-                if let Some(&idx) = inst.layout.indices.get(fname.as_ref()) {
+                if let Some(&idx) = inst.layout().indices.get(fname.as_ref()) {
                     if inst.locked.get() {
                         return Err(self.locked_value_error(&object));
                     }
-                    if inst.layout.slots[idx].2 && !self.hidden_field_access_allowed(inst) {
-                        return Err(self.hidden_field_error(fname, &inst.struct_name));
+                    if inst.layout().slots[idx].2 && !self.hidden_field_access_allowed(inst) {
+                        return Err(self.hidden_field_error(fname, inst.struct_name()));
                     }
                     let value = self.check_field_value(
-                        &inst.struct_name,
+                        inst.struct_name(),
                         fname,
-                        &inst.layout.slots[idx].1,
+                        &inst.layout().slots[idx].1,
                         value,
                     )?;
                     inst.set_field(idx, value);
                     Ok(())
                 } else {
                     Err(self.runtime_error_hint(
-                        &format!("field '{}' not declared on {}", fname, inst.struct_name),
+                        &format!("field '{}' not declared on {}", fname, inst.struct_name()),
                         "check the struct definition for available fields",
                     ))
                 }
@@ -1609,7 +1587,7 @@ impl VM {
                 if entries.borrow().is_locked() {
                     return Err(self.locked_value_error(&object));
                 }
-                let key = Value::String(Rc::clone(fname));
+                let key = Value::String(fname.clone());
                 entries.borrow_mut().insert(key, value);
                 Ok(())
             }
@@ -2428,7 +2406,7 @@ impl VM {
     /// Map keys and set elements must have a hashable projection; non-hashable
     /// keys are refused.
     pub(crate) fn require_hashable_key(&self, key: &Value, what: &str) -> Result<(), VMError> {
-        if key.try_hash_key().is_some() {
+        if key.is_hashable() {
             return Ok(());
         }
         Err(self.runtime_error_coded(
@@ -2928,10 +2906,10 @@ impl VM {
                     if has_tag == 1 {
                         let tag = self.pop();
                         let value = self.pop();
-                        let tag_str: Rc<String> = if let Some(s) = tag.as_string() {
-                            Rc::clone(s)
+                        let tag_str: OxStr = if let Some(s) = tag.as_string() {
+                            s.clone()
                         } else {
-                            Rc::new(format!("{}", tag))
+                            rc_str(format!("{}", tag))
                         };
                         self.push(Value::ErrorValue(Rc::new(ErrorValueData {
                             msg: rc_str(format!("{}", value)),
@@ -3126,6 +3104,12 @@ impl VM {
                     }
                 }
 
+                OpCode::IterPrep => {
+                    let iterable = self.pop();
+                    let prepared = iter_prep(iterable);
+                    self.push(prepared);
+                }
+
                 OpCode::IterLen => {
                     let iterable = self.pop();
                     let len = self.iter_len(&iterable)?;
@@ -3225,7 +3209,7 @@ impl VM {
                             ("None", Value::None) => true,
                             ("fun", Value::Closure(_)) => true,
                             ("fun", Value::Builtin(_)) => true,
-                            (name, Value::StructInstance(inst)) => inst.struct_name == name,
+                            (name, Value::StructInstance(inst)) => inst.struct_name() == name,
                             _ => false,
                         };
                         self.push(Value::Boolean(matches));
@@ -3259,18 +3243,17 @@ impl VM {
                         let variant = def
                             .variants
                             .iter()
-                            .find(|v| v.name.as_str() == vname.as_ref());
+                            .enumerate()
+                            .find(|(_, v)| v.name.as_str() == vname.as_ref());
                         match variant {
-                            Some(v) => {
-                                if let crate::vm::value::VmEnumVariantKind::Unit(disc) = &v.kind {
+                            Some((vi, v)) => {
+                                if let crate::vm::value::VmEnumVariantKind::Unit(_) = &v.kind {
                                     self.push(Value::EnumInstance(Rc::new(
-                                        crate::vm::value::ObjEnumInstance {
-                                            enum_name: def.name.clone(),
-                                            variant_name: v.name.clone(),
-                                            payload: crate::vm::value::VmEnumPayload::Unit(
-                                                disc.clone(),
-                                            ),
-                                        },
+                                        crate::vm::value::ObjEnumInstance::new(
+                                            Rc::clone(def),
+                                            vi,
+                                            Vec::new(),
+                                        ),
                                     )));
                                 } else {
                                     return Err(self.runtime_error(&format!(
@@ -3301,7 +3284,7 @@ impl VM {
                     let args: Vec<Value> = self.stack_drain_from(start);
                     let enum_val = self.pop();
                     let vname = if let Some(s) = variant_name.as_string() {
-                        Rc::clone(s)
+                        s.clone()
                     } else {
                         return Err(self.runtime_error("expected variant name string"));
                     };
@@ -3309,9 +3292,10 @@ impl VM {
                         let variant = def
                             .variants
                             .iter()
-                            .find(|v| v.name.as_str() == vname.as_ref());
+                            .enumerate()
+                            .find(|(_, v)| v.name.as_str() == vname.as_ref());
                         match variant {
-                            Some(v) => {
+                            Some((vi, v)) => {
                                 if let crate::vm::value::VmEnumVariantKind::Tuple(expected) =
                                     &v.kind
                                 {
@@ -3327,11 +3311,11 @@ impl VM {
                                     let args =
                                         self.check_variant_args(&def.name, v, expected, args)?;
                                     self.push(Value::EnumInstance(Rc::new(
-                                        crate::vm::value::ObjEnumInstance {
-                                            enum_name: def.name.clone(),
-                                            variant_name: v.name.clone(),
-                                            payload: crate::vm::value::VmEnumPayload::Tuple(args),
-                                        },
+                                        crate::vm::value::ObjEnumInstance::new(
+                                            Rc::clone(def),
+                                            vi,
+                                            args,
+                                        ),
                                     )));
                                 } else {
                                     return Err(self.runtime_error(&format!(
@@ -3360,15 +3344,9 @@ impl VM {
                     let variant_name = self.frames[frame_idx].read_constant(variant_idx).clone();
                     let start = self.stack.len() - field_count * 2;
                     let flat: Vec<Value> = self.stack_drain_from(start);
-                    let mut fields: Vec<(String, Value)> = Vec::new();
-                    for pair in flat.chunks(2) {
-                        if let Some(fname) = pair[0].as_string() {
-                            fields.push((fname.to_string(), pair[1].clone()));
-                        }
-                    }
                     let enum_val = self.pop();
                     let vname = if let Some(s) = variant_name.as_string() {
-                        Rc::clone(s)
+                        s.clone()
                     } else {
                         return Err(self.runtime_error("expected variant name string"));
                     };
@@ -3376,44 +3354,58 @@ impl VM {
                         let variant = def
                             .variants
                             .iter()
-                            .find(|v| v.name.as_str() == vname.as_ref());
+                            .enumerate()
+                            .find(|(_, v)| v.name.as_str() == vname.as_ref());
                         match variant {
-                            Some(v) => {
+                            Some((vi, v)) => {
                                 if let crate::vm::value::VmEnumVariantKind::Struct(expected) =
                                     &v.kind
                                 {
-                                    if expected.len() != fields.len() {
+                                    if expected.len() != field_count {
                                         return Err(self.runtime_error(&format!(
                                             "struct variant {}.{} expects {} fields, got {}",
                                             def.name,
                                             v.name,
                                             expected.len(),
-                                            fields.len()
+                                            field_count
                                         )));
                                     }
-                                    for (fname, value) in fields.iter_mut() {
+                                    let owner = format!("{}.{}", def.name, v.name);
+                                    let mut slots: Vec<Option<Value>> = vec![None; expected.len()];
+                                    for pair in flat.chunks(2) {
+                                        let fname = pair[0].as_string().map_or("", |s| s.as_str());
                                         let Some(i) = expected.iter().position(|n| n == fname)
                                         else {
                                             return Err(self.runtime_error(&format!(
-                                                "struct variant {}.{} has no field '{}'",
-                                                def.name, v.name, fname
+                                                "struct variant {owner} has no field '{fname}'"
                                             )));
                                         };
-                                        if let Some(ty) = v.field_types.get(i) {
-                                            let owner = format!("{}.{}", def.name, v.name);
-                                            let checked = std::mem::replace(value, Value::None);
-                                            *value =
-                                                self.check_field_value(&owner, fname, ty, checked)?;
+                                        if slots[i].is_some() {
+                                            return Err(self.runtime_error(&format!(
+                                                "struct variant {owner} sets field '{fname}' twice"
+                                            )));
                                         }
+                                        let value = match v.field_types.get(i) {
+                                            Some(ty) => self.check_field_value(
+                                                &owner,
+                                                fname,
+                                                ty,
+                                                pair[1].clone(),
+                                            )?,
+                                            None => pair[1].clone(),
+                                        };
+                                        slots[i] = Some(value);
                                     }
+                                    let values: Vec<Value> = slots
+                                        .into_iter()
+                                        .map(|v| v.unwrap_or(Value::None))
+                                        .collect();
                                     self.push(Value::EnumInstance(Rc::new(
-                                        crate::vm::value::ObjEnumInstance {
-                                            enum_name: def.name.clone(),
-                                            variant_name: v.name.clone(),
-                                            payload: crate::vm::value::VmEnumPayload::Struct(
-                                                fields,
-                                            ),
-                                        },
+                                        crate::vm::value::ObjEnumInstance::new(
+                                            Rc::clone(def),
+                                            vi,
+                                            values,
+                                        ),
                                     )));
                                 } else {
                                     return Err(self.runtime_error(&format!(
@@ -3964,13 +3956,13 @@ impl VM {
                 let args: Vec<Value> = self.stack_drain_from(start);
                 self.pop();
 
-                let def_name = def.name.clone();
+                let def_name: &str = &def.name;
                 let layout = self.field_layout_of(def)?;
                 let mut field_vec: Vec<Value> = Vec::with_capacity(layout.slots.len());
                 let mut missing: Vec<String> = Vec::new();
                 let outside = self
                     .active_closure_method_of()
-                    .is_none_or(|owner| !self.struct_chain_contains(&def_name, owner));
+                    .is_none_or(|owner| !self.struct_chain_contains(def_name, owner));
                 for (i, slot) in layout.slots.iter().enumerate() {
                     let supplied_here =
                         i < args.len() || named_args.iter().any(|(n, _)| *n == slot.0);
@@ -3984,9 +3976,9 @@ impl VM {
                         ));
                     }
                     let val = if i < args.len() {
-                        self.check_field_value(&def_name, &slot.0, &slot.1, args[i].clone())?
+                        self.check_field_value(def_name, &slot.0, &slot.1, args[i].clone())?
                     } else if let Some((_, v)) = named_args.iter().find(|(n, _)| *n == slot.0) {
-                        self.check_field_value(&def_name, &slot.0, &slot.1, v.clone())?
+                        self.check_field_value(def_name, &slot.0, &slot.1, v.clone())?
                     } else {
                         if !Self::field_is_optional(&slot.1) {
                             missing.push(format!("`{}`", slot.0));
@@ -4024,12 +4016,8 @@ impl VM {
                     ));
                 }
 
-                self.push(Value::StructInstance(Rc::new(ObjStructInstance::new(
-                    def_name,
-                    field_vec,
-                    layout,
-                    Rc::clone(def),
-                ))));
+                let instance = ObjStructInstance::new(field_vec, layout, Rc::clone(def));
+                self.push(Value::StructInstance(Rc::new(instance)));
                 Ok(())
             }
             _ => Err(self.runtime_error_hint(
@@ -4090,7 +4078,7 @@ impl VM {
 
         match instance.repr() {
             ValueRepr::StructInstance(inst) => {
-                let field_val = if let Some(&idx) = inst.layout.indices.get(method_name) {
+                let field_val = if let Some(&idx) = inst.layout().indices.get(method_name) {
                     Some(inst.get_field(idx))
                 } else {
                     None
@@ -4104,7 +4092,11 @@ impl VM {
                     .find_method_on_def(&inst.def, method_name)
                     .ok_or_else(|| {
                         self.runtime_error_hint(
-                            &format!("method '{}' not found on {}", method_name, inst.struct_name),
+                            &format!(
+                                "method '{}' not found on {}",
+                                method_name,
+                                inst.struct_name()
+                            ),
                             "check the struct definition and its parent for available methods",
                         )
                     })?;
@@ -4123,7 +4115,11 @@ impl VM {
                 }
 
                 Err(self.runtime_error_hint(
-                    &format!("method '{}' not found on {}", method_name, inst.struct_name),
+                    &format!(
+                        "method '{}' not found on {}",
+                        method_name,
+                        inst.struct_name()
+                    ),
                     "check the struct definition for available methods",
                 ))
             }
@@ -4177,10 +4173,14 @@ impl VM {
                 ))
             }
             ValueRepr::EnumDef(def) => {
-                let variant = def.variants.iter().find(|v| v.name == method_name).cloned();
+                let variant = def
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .find(|(_, v)| v.name == method_name);
                 match variant {
-                    Some(v) => match v.kind {
-                        crate::vm::value::VmEnumVariantKind::Tuple(ref expected) => {
+                    Some((vi, v)) => match &v.kind {
+                        crate::vm::value::VmEnumVariantKind::Tuple(expected) => {
                             if expected.len() != arg_count {
                                 return Err(self.runtime_error(&format!(
                                     "tuple variant {}.{} expects {} arguments, got {}",
@@ -4193,13 +4193,9 @@ impl VM {
                             let start = self.stack.len() - arg_count;
                             let args: Vec<Value> = self.stack_drain_from(start);
                             self.pop();
-                            let args = self.check_variant_args(&def.name, &v, expected, args)?;
+                            let args = self.check_variant_args(&def.name, v, expected, args)?;
                             self.push(Value::EnumInstance(Rc::new(
-                                crate::vm::value::ObjEnumInstance {
-                                    enum_name: def.name.clone(),
-                                    variant_name: v.name.clone(),
-                                    payload: crate::vm::value::VmEnumPayload::Tuple(args),
-                                },
+                                crate::vm::value::ObjEnumInstance::new(Rc::clone(def), vi, args),
                             )));
                             Ok(())
                         }
@@ -4237,6 +4233,19 @@ impl VM {
     /// Resolve a struct def by name (from globals).
     #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     #[inline(always)]
+    /// The enum named `name` in the main script's globals or the running module's.
+    pub(crate) fn get_enum_def(&self, name: &str) -> Option<Rc<crate::vm::value::ObjEnumDef>> {
+        if let Some(Value::EnumDef(def)) = self.globals.get(name) {
+            return Some(Rc::clone(def));
+        }
+        if let Some(mg) = self.active_module_globals()
+            && let Some(Value::EnumDef(def)) = mg.get(name)
+        {
+            return Some(Rc::clone(def));
+        }
+        None
+    }
+
     pub(crate) fn get_struct_def(&self, name: &str) -> Option<Rc<crate::vm::value::ObjStructDef>> {
         if let Some(Value::StructDef(def)) = self.globals.get(name) {
             return Some(Rc::clone(def));
@@ -4709,13 +4718,24 @@ impl VM {
     }
 
     /// Length of an iterable for an `each` loop. `[it] -> len`.
+    ///
+    /// Maps and sets close the gaps removals left, so `iter_get` and
+    /// `iter_entry` reach each position directly.
     pub(crate) fn iter_len(&self, iterable: &Value) -> Result<i64, VMError> {
         match iterable.repr() {
             ValueRepr::Array(a) => Ok(a.borrow().len() as i64),
-            ValueRepr::String(s) => Ok(s.chars().count() as i64),
+            ValueRepr::String(s) => Ok(s.char_len() as i64),
             ValueRepr::Tuple(t) => Ok(t.len() as i64),
-            ValueRepr::Set(s) => Ok(s.borrow().len() as i64),
-            ValueRepr::Map(m) => Ok(m.borrow().len() as i64),
+            ValueRepr::Set(s) => {
+                let mut s = s.borrow_mut();
+                s.compact();
+                Ok(s.len() as i64)
+            }
+            ValueRepr::Map(m) => {
+                let mut m = m.borrow_mut();
+                m.compact();
+                Ok(m.len() as i64)
+            }
             _ => Err(self.runtime_error_hint(
                 &format!("cannot iterate over {}", iterable.type_name()),
                 "each loops work with arrays, tuples, strings, sets, and maps",
@@ -4740,7 +4760,7 @@ impl VM {
                 ValueRepr::Integer(i) => i as usize,
                 _ => return Err(self.runtime_error("index must be integer")),
             };
-            return Ok(match borrowed.entries().get(idx) {
+            return Ok(match borrowed.get_index(idx) {
                 Some((k, v)) => (k.clone(), v.clone()),
                 None => (Value::None, Value::None),
             });
@@ -4758,15 +4778,14 @@ impl VM {
         Ok(match iterable.repr() {
             ValueRepr::Array(a) => a.borrow().get(idx).cloned().unwrap_or(Value::None),
             ValueRepr::String(s) => s
-                .chars()
-                .nth(idx)
-                .map(|c| Value::String(rc_str(c.to_string())))
+                .char_at(idx)
+                .map(|c| Value::String(OxStr::from_char(c)))
                 .unwrap_or(Value::None),
             ValueRepr::Tuple(t) => t.get(idx).cloned().unwrap_or(Value::None),
-            ValueRepr::Set(s) => s.borrow().items().get(idx).cloned().unwrap_or(Value::None),
+            ValueRepr::Set(s) => s.borrow().get_index(idx).cloned().unwrap_or(Value::None),
             ValueRepr::Map(m) => {
                 let borrowed = m.borrow();
-                if let Some((k, v)) = borrowed.entries().get(idx) {
+                if let Some((k, v)) = borrowed.get_index(idx) {
                     Value::Tuple(Rc::new(vec![k.clone(), v.clone()].into()))
                 } else {
                     Value::None
@@ -4816,9 +4835,9 @@ impl VM {
                 Ok(borrowed[idx].clone())
             }
             (Value::String(s), Value::Integer(i)) => {
-                let chars: Vec<char> = s.chars().collect();
-                let idx = self.sequence_index(*i, chars.len(), "STRING")?;
-                Ok(Value::String(rc_str(chars[idx].to_string())))
+                let idx = self.sequence_index(*i, s.char_len(), "STRING")?;
+                let c = s.char_at(idx).expect("sequence_index bounds the position");
+                Ok(Value::String(OxStr::from_char(c)))
             }
             (Value::Tuple(t), Value::Integer(i)) => {
                 let idx = self.sequence_index(*i, t.len(), "TUPLE")?;
@@ -4942,19 +4961,10 @@ impl VM {
                 Ok(Value::Array(Rc::new(RefCell::new(sliced.into()))))
             }
             ValueRepr::String(s) => {
-                let len = s.chars().count();
+                let len = s.char_len();
                 let start_idx = self.slice_bound(start, 0, len)?;
                 let end_idx = self.slice_bound(end, len, len)?;
-                if start_idx < end_idx {
-                    let sliced: String = s
-                        .chars()
-                        .skip(start_idx)
-                        .take(end_idx - start_idx)
-                        .collect();
-                    Ok(Value::String(rc_str(sliced)))
-                } else {
-                    Ok(Value::String(rc_str("")))
-                }
+                Ok(Value::String(s.char_slice(start_idx, end_idx)))
             }
             ValueRepr::Tuple(t) => {
                 let len = t.len();
@@ -5399,7 +5409,7 @@ impl VM {
                     ValueRepr::String(s) => {
                         let elements: Vec<Value> = s
                             .chars()
-                            .map(|c| Value::String(rc_str(c.to_string())))
+                            .map(|c| Value::String(OxStr::from_char(c)))
                             .collect();
                         Ok(Value::Array(Rc::new(RefCell::new(elements.into()))))
                     }
@@ -5511,10 +5521,15 @@ fn lock_rec(value: &Value, seen: &mut HashMap<usize, Value>) -> Value {
             if let Some(done) = seen.get(&key) {
                 return done.clone();
             }
+            let layout = Rc::clone(
+                inst.def
+                    .layout
+                    .get()
+                    .expect("an instance's def has a layout"),
+            );
             let copy = Rc::new(ObjStructInstance::new(
-                inst.struct_name.clone(),
                 vec![Value::None; inst.field_slice().len()],
-                Rc::clone(&inst.layout),
+                layout,
                 Rc::clone(&inst.def),
             ));
             seen.insert(key, Value::StructInstance(Rc::clone(&copy)));
@@ -5526,27 +5541,31 @@ fn lock_rec(value: &Value, seen: &mut HashMap<usize, Value>) -> Value {
             Value::StructInstance(copy)
         }
         Value::EnumInstance(e) => {
-            let payload = match &e.payload {
-                VmEnumPayload::Unit(v) => {
-                    VmEnumPayload::Unit(v.as_ref().map(|v| lock_rec(v, seen)))
-                }
-                VmEnumPayload::Tuple(vs) => {
-                    VmEnumPayload::Tuple(vs.iter().map(|v| lock_rec(v, seen)).collect())
-                }
-                VmEnumPayload::Struct(fs) => VmEnumPayload::Struct(
-                    fs.iter()
-                        .map(|(n, v)| (n.clone(), lock_rec(v, seen)))
-                        .collect(),
-                ),
-            };
-            Value::EnumInstance(Rc::new(ObjEnumInstance {
-                enum_name: e.enum_name.clone(),
-                variant_name: e.variant_name.clone(),
-                payload,
-            }))
+            let values = e.values().iter().map(|v| lock_rec(v, seen)).collect();
+            Value::EnumInstance(Rc::new(ObjEnumInstance::new(
+                Rc::clone(&e.def),
+                e.variant_index(),
+                values,
+            )))
         }
         Value::Wrapped(inner) => Value::Wrapped(Rc::new(lock_rec(inner, seen))),
         other => other.clone(),
+    }
+}
+
+/// An `each` loop's iterable, ready for O(1) steps: a string with non-ASCII
+/// characters becomes a tuple of one-character strings; anything else is
+/// returned as it is.
+pub(crate) fn iter_prep(iterable: Value) -> Value {
+    match &iterable {
+        Value::String(s) if !s.is_ascii() => {
+            let chars: Vec<Value> = s
+                .chars()
+                .map(|c| Value::String(OxStr::from_char(c)))
+                .collect();
+            Value::Tuple(Rc::new(chars.into()))
+        }
+        _ => iterable,
     }
 }
 
