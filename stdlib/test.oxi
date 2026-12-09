@@ -3,7 +3,7 @@ struct Expectation {
 }
 
 Expectation includes {
-    fun eq(expected <generic>) {
+    fun eq(expected <generic>) <bool> {
         option {
             self.actual == expected -> {
                 True
@@ -14,7 +14,7 @@ Expectation includes {
         }
     }
 
-    fun ne(expected <generic>) {
+    fun ne(expected <generic>) <bool> {
         option {
             self.actual != expected -> {
                 True
@@ -25,7 +25,7 @@ Expectation includes {
         }
     }
 
-    fun gt(bound <generic>) {
+    fun gt(bound <generic>) <bool> {
         option {
             self.actual > bound -> {
                 True
@@ -36,7 +36,7 @@ Expectation includes {
         }
     }
 
-    fun gte(bound <generic>) {
+    fun gte(bound <generic>) <bool> {
         option {
             self.actual >= bound -> {
                 True
@@ -47,7 +47,7 @@ Expectation includes {
         }
     }
 
-    fun lt(bound <generic>) {
+    fun lt(bound <generic>) <bool> {
         option {
             self.actual < bound -> {
                 True
@@ -58,7 +58,7 @@ Expectation includes {
         }
     }
 
-    fun lte(bound <generic>) {
+    fun lte(bound <generic>) <bool> {
         option {
             self.actual <= bound -> {
                 True
@@ -69,7 +69,7 @@ Expectation includes {
         }
     }
 
-    fun truthy() {
+    fun truthy() <bool> {
         option {
             self.actual -> {
                 True
@@ -80,7 +80,7 @@ Expectation includes {
         }
     }
 
-    fun falsy() {
+    fun falsy() <bool> {
         option {
             self.actual -> {
                 <fail>("expected a falsy value but got {self.actual}")
@@ -91,7 +91,7 @@ Expectation includes {
         }
     }
 
-    fun contains(item <generic>) {
+    fun contains(item <generic>) <bool> {
         option {
             has(self.actual, item) -> {
                 True
@@ -102,7 +102,7 @@ Expectation includes {
         }
     }
 
-    fun is_error() {
+    fun is_error() <bool> {
         option {
             is_error(self.actual) -> {
                 True
@@ -113,7 +113,7 @@ Expectation includes {
         }
     }
 
-    fun is_value() {
+    fun is_value() <bool> {
         option {
             is_value(self.actual) -> {
                 True
@@ -125,4 +125,4 @@ Expectation includes {
     }
 }
 
-fun expect(actual <generic>) { Expectation(actual=actual) }
+fun expect(actual <generic>) <Expectation> { Expectation(actual=actual) }

@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Fixed: return types no longer slow down the JIT
+
+A declared return type made recursive and closure-called functions 3.5 to 5
+times slower under the JIT: `fib(n <int>) <int>` took 199 ms where the
+unannotated version took 55 ms. The check boxed the result out of its register
+and called a runtime helper on every return, and a typed `fun(y) <int> { x + y }`
+was no longer inlined at its call site. Now a result that is already an int or
+float in a register skips the check entirely, a result in memory is checked
+inline by its tag (the helper only runs for other types or a mismatch), and the
+typed closure is inlined again. Typed and untyped code run at the same speed,
+and every mismatch is still reported with the same message by the interpreter,
+the tiered JIT and the eager JIT.
+
+### Changed: the standard library and examples declare return types
+
+Every standard library function and example function that produces a value
+now declares its return type, including `None` and `Error` where it can return
+one, and constant lookup tables use `lock`. Functions run only for their
+effects, and functions that return a function, stay unannotated.
+
 ### Added: `lock`
 
 `lock name = value` declares a variable that can never change, holding a value

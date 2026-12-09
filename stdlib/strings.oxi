@@ -1,38 +1,38 @@
-fun split(s <str>, delim <str>) { __split(s, delim) }
+fun split(s <str>, delim <str>) <array> { __split(s, delim) }
 
-fun join(arr <array>, delim <str>) { __join(arr, delim) }
+fun join(arr <array>, delim <str>) <str> { __join(arr, delim) }
 
-fun trim(s <str>) { __trim(s) }
+fun trim(s <str>) <str> { __trim(s) }
 
-fun strip(s <str>, chars <str>) { __strip(s, chars) }
+fun strip(s <str>, chars <str>) <str> { __strip(s, chars) }
 
-fun strip_left(s <str>, chars <str>) { __strip_left(s, chars) }
+fun strip_left(s <str>, chars <str>) <str> { __strip_left(s, chars) }
 
-fun strip_right(s <str>, chars <str>) { __strip_right(s, chars) }
+fun strip_right(s <str>, chars <str>) <str> { __strip_right(s, chars) }
 
-fun upper(s <str>) { __upper(s) }
+fun upper(s <str>) <str> { __upper(s) }
 
-fun lower(s <str>) { __lower(s) }
+fun lower(s <str>) <str> { __lower(s) }
 
-fun replace(s <str>, old <str>, new_str <str>) { __replace(s, old, new_str) }
+fun replace(s <str>, old <str>, new_str <str>) <str> { __replace(s, old, new_str) }
 
-fun starts_with(s <str>, prefix <str>) { __starts_with(s, prefix) }
+fun starts_with(s <str>, prefix <str>) <bool> { __starts_with(s, prefix) }
 
-fun ends_with(s <str>, suffix <str>) { __ends_with(s, suffix) }
+fun ends_with(s <str>, suffix <str>) <bool> { __ends_with(s, suffix) }
 
-fun contains_str(s <str>, sub <str>) { __contains_str(s, sub) }
+fun contains_str(s <str>, sub <str>) <bool> { __contains_str(s, sub) }
 
-fun contains(s <str>, sub <str>) { __contains_str(s, sub) }
+fun contains(s <str>, sub <str>) <bool> { __contains_str(s, sub) }
 
-fun slice(s <str>, start <int>, end <int>) { s[start:end] }
+fun slice(s <str>, start <int>, end <int>) <str> { s[start:end] }
 
-fun char_at(s <str>, i <int>) { str(s[i]) }
+fun char_at(s <str>, i <int>) <str> { str(s[i]) }
 
-fun is_empty(s <str>) { len(s) == 0 }
+fun is_empty(s <str>) <bool> { len(s) == 0 }
 
-fun byte_len(s <str>) { __byte_len(s) }
+fun byte_len(s <str>) <int> { __byte_len(s) }
 
-fun reverse(s <str>) {
+fun reverse(s <str>) <str> {
     result <str> := ""
     each c in chars(s) {
         result = str(c) + result
@@ -40,7 +40,7 @@ fun reverse(s <str>) {
     result
 }
 
-fun repeated(s <str>, n <int>) {
+fun repeated(s <str>, n <int>) <str> {
     result <str> := ""
     i <int>
     repeat when i < n {
@@ -50,7 +50,7 @@ fun repeated(s <str>, n <int>) {
     result
 }
 
-fun pad_left(s <str>, width <int>, fill <str>) {
+fun pad_left(s <str>, width <int>, fill <str>) <str> {
     result <str> := s
     have <int> := len(chars(s))
     step <int> := len(chars(fill))
@@ -66,7 +66,7 @@ fun pad_left(s <str>, width <int>, fill <str>) {
     result
 }
 
-fun pad_right(s <str>, width <int>, fill <str>) {
+fun pad_right(s <str>, width <int>, fill <str>) <str> {
     result <str> := s
     have <int> := len(chars(s))
     step <int> := len(chars(fill))
@@ -82,7 +82,7 @@ fun pad_right(s <str>, width <int>, fill <str>) {
     result
 }
 
-fun capitalize(s <str>) {
+fun capitalize(s <str>) <str> {
     option {
         len(s) == 0 -> {
             s
@@ -98,8 +98,8 @@ fun capitalize(s <str>) {
     }
 }
 
-fun index_of(s <str>, sub <str>, start <int> = 0) { __str_index_of(s, sub, start) }
+fun index_of(s <str>, sub <str>, start <int> = 0) <int> { __str_index_of(s, sub, start) }
 
-fun count(s <str>, sub <str>) { __str_count(s, sub) }
+fun count(s <str>, sub <str>) <int> { __str_count(s, sub) }
 
-fun lines(s <str>) { split(s, "\n") }
+fun lines(s <str>) <array> { split(s, "\n") }

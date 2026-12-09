@@ -8,7 +8,7 @@ struct Matrix {
 }
 
 Matrix includes {
-    fun init(value? <generic>) {
+    fun init(value? <generic>) <Matrix> {
         new_matrix <array>
         option {
             type(value) == "ARRAY" -> {
@@ -40,17 +40,17 @@ Matrix includes {
         Matrix(self.row_size, self.col_size, new_matrix)
     }
 
-    fun zeros_matrix() { self.init(0) }
+    fun zeros_matrix() <Matrix> { self.init(0) }
 
-    fun ones_matrix() { self.init(1) }
+    fun ones_matrix() <Matrix> { self.init(1) }
 
-    fun zeros() { self.zeros_matrix() }
+    fun zeros() <Matrix> { self.zeros_matrix() }
 
-    fun ones() { self.ones_matrix() }
+    fun ones() <Matrix> { self.ones_matrix() }
 
-    fun random_matrix(random_value <int> || <float>) { self.init(random_value) }
+    fun random_matrix(random_value <int> || <float>) <Matrix> { self.init(random_value) }
 
-    fun randomized_matrix(value_type <str> = "int") {
+    fun randomized_matrix(value_type <str> = "int") <Matrix> {
         new_matrix <array>
         each row in range(self.row_size) {
             new_row <array>
@@ -63,9 +63,9 @@ Matrix includes {
         Matrix(self.row_size, self.col_size, new_matrix)
     }
 
-    fun rand_int() { self.randomized_matrix("int") }
+    fun rand_int() <Matrix> { self.randomized_matrix("int") }
 
-    fun to_array() {
+    fun to_array() <array> {
         new_matrix <array>
         option {
             self.data == None -> {
@@ -80,9 +80,9 @@ Matrix includes {
         new_matrix
     }
 
-    fun shape() { [self.row_size, self.col_size] }
+    fun shape() <array> { [self.row_size, self.col_size] }
 
-    fun transpose() {
+    fun transpose() <Matrix> {
         values := self.to_array()
         new_matrix <array>
         each col in range(self.col_size) {
@@ -95,7 +95,7 @@ Matrix includes {
         Matrix(self.col_size, self.row_size, new_matrix)
     }
 
-    fun flatten() {
+    fun flatten() <array> {
         flat <array>
         each row in self.to_array() {
             each value in row {
@@ -105,7 +105,7 @@ Matrix includes {
         flat
     }
 
-    fun reshape(new_row_size <int>, new_col_size <int>) {
+    fun reshape(new_row_size <int>, new_col_size <int>) <Matrix> {
         old_count := self.row_size * self.col_size
         new_count := new_row_size * new_col_size
         option {
@@ -125,7 +125,7 @@ Matrix includes {
         Matrix(new_row_size, new_col_size, new_matrix)
     }
 
-    fun scale(k <int> || <float>) {
+    fun scale(k <int> || <float>) <Matrix> {
         new_matrix <array>
         each row in self.to_array() {
             new_row <array>
@@ -137,9 +137,9 @@ Matrix includes {
         Matrix(self.row_size, self.col_size, new_matrix)
     }
 
-    fun get_row(row <int>) { self.to_array()[row] }
+    fun get_row(row <int>) <array> { self.to_array()[row] }
 
-    fun get_col(col <int>) {
+    fun get_col(col <int>) <array> {
         new_col <array>
         each row in self.to_array() {
             push(new_col, row[col])
@@ -147,7 +147,7 @@ Matrix includes {
         new_col
     }
 
-    fun diagonal() {
+    fun diagonal() <array> {
         values := self.to_array()
         new_diagonal <array>
         each i in range(math.min(self.row_size, self.col_size)) {
@@ -156,7 +156,7 @@ Matrix includes {
         new_diagonal
     }
 
-    fun trace() {
+    fun trace() <int> || <float> {
         option {
             self.row_size != self.col_size -> {
                 <fail>(<Error<not_square>>("Trace needs a square matrix: got {self.row_size}x{self.col_size}"))
@@ -169,7 +169,7 @@ Matrix includes {
         total
     }
 
-    fun determinant() {
+    fun determinant() <int> || <float> {
         option {
             self.row_size != self.col_size -> {
                 <fail>(<Error<not_square>>("Determinant needs a square matrix: got {self.row_size}x{self.col_size}"))
@@ -206,7 +206,7 @@ Matrix includes {
         1 unless size > 0 then sign * values[size - 1][size - 1]
     }
 
-    fun inverse() {
+    fun inverse() <Matrix> {
         option {
             self.row_size != self.col_size -> {
                 <fail>(<Error<not_square>>("Inverse needs a square matrix: got {self.row_size}x{self.col_size}"))
@@ -270,7 +270,7 @@ Matrix includes {
     }
 }
 
-fun identity(size <int>) {
+fun identity(size <int>) <Matrix> {
     new_matrix <array>
     each row in range(size) {
         new_row <array>
@@ -282,7 +282,7 @@ fun identity(size <int>) {
     Matrix(size, size, new_matrix)
 }
 
-fun add(mat1 <Matrix>, mat2 <Matrix>) {
+fun add(mat1 <Matrix>, mat2 <Matrix>) <Matrix> {
     option {
         mat1.row_size != mat2.row_size or mat1.col_size != mat2.col_size -> {
             <fail>(<Error<size_mismatch>>("Can't add {mat1.row_size}x{mat1.col_size} and {mat2.row_size}x{mat2.col_size}: sizes must match"))
@@ -301,7 +301,7 @@ fun add(mat1 <Matrix>, mat2 <Matrix>) {
     Matrix(mat1.row_size, mat1.col_size, new_matrix)
 }
 
-fun subtract(mat1 <Matrix>, mat2 <Matrix>) {
+fun subtract(mat1 <Matrix>, mat2 <Matrix>) <Matrix> {
     option {
         mat1.row_size != mat2.row_size or mat1.col_size != mat2.col_size -> {
             <fail>(<Error<size_mismatch>>("Can't subtract {mat1.row_size}x{mat1.col_size} and {mat2.row_size}x{mat2.col_size}: sizes must match"))
@@ -320,7 +320,7 @@ fun subtract(mat1 <Matrix>, mat2 <Matrix>) {
     Matrix(mat1.row_size, mat1.col_size, new_matrix)
 }
 
-fun multiply(mat1 <Matrix>, mat2 <Matrix>) {
+fun multiply(mat1 <Matrix>, mat2 <Matrix>) <Matrix> {
     option {
         mat1.row_size != mat2.row_size or mat1.col_size != mat2.col_size -> {
             <fail>(<Error<size_mismatch>>("Can't multiply {mat1.row_size}x{mat1.col_size} and {mat2.row_size}x{mat2.col_size}: sizes must match"))
@@ -339,7 +339,7 @@ fun multiply(mat1 <Matrix>, mat2 <Matrix>) {
     Matrix(mat1.row_size, mat1.col_size, new_matrix)
 }
 
-fun dot_product(mat1 <Matrix>, mat2 <Matrix>) {
+fun dot_product(mat1 <Matrix>, mat2 <Matrix>) <Matrix> {
     option {
         mat1.col_size != mat2.row_size -> {
             <fail>(<Error<size_mismatch>>("Can't take the dot product of {mat1.row_size}x{mat1.col_size} and {mat2.row_size}x{mat2.col_size}: expected {mat1.col_size} rows in the second matrix, got {mat2.row_size}"))

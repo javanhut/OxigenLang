@@ -11,10 +11,10 @@ Counter includes {
         self.val = self.val + amount
     }
 
-    fun get() { self.val }
+    fun get() <int> { self.val }
 }
 
-fun run(n <int>) {
+fun run(n <int>) <int> {
     c <Counter> := Counter(0)
     i <int> := 0
     repeat when i < n {

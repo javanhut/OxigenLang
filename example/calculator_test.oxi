@@ -1,10 +1,10 @@
-fun add(a <int>, b <int>) { a + b }
+fun add(a <int>, b <int>) <int> { a + b }
 
-fun sub(a <int>, b <int>) { a - b }
+fun sub(a <int>, b <int>) <int> { a - b }
 
-fun mul(a <int>, b <int>) { a * b }
+fun mul(a <int>, b <int>) <int> { a * b }
 
-fun safe_div(a <int>, b <int>) {
+fun safe_div(a <int>, b <int>) <Error<div_by_zero>> || <Value> {
     option {
         b == 0 -> {
             <Error<div_by_zero>>("cannot divide by zero")
@@ -32,7 +32,7 @@ fun safe_div(a <int>, b <int>) {
 }
 
 <test>("collections") {
-    nums <array> := [1, 2, 3, 4]
+    lock nums <array> = [1, 2, 3, 4]
     expect(nums).contains(3)
     expect(len(nums)).eq(4)
 }

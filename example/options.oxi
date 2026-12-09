@@ -1,4 +1,4 @@
-fun enumerate(arr <array>) {
+fun enumerate(arr <array>) <array> {
     count_arr <array>
     count <int>
     each val in arr {

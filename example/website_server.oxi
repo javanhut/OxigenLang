@@ -1,8 +1,8 @@
 introduce api
 
-fun home(req <map>) { api.file("example/website/index.html") }
+fun home(req <map>) <api.Res> || <api.FileRes> { api.file("example/website/index.html") }
 
-fun assets(req <map>) { api.static_dir(req, "example/website") }
+fun assets(req <map>) <api.Res> || <api.FileRes> { api.static_dir(req, "example/website") }
 
 fun routes(cfg <map>) {
     app := api.app(cfg)

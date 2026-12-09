@@ -17,7 +17,7 @@ c1.data = "now a string"
 c1.show()
 c1.data = True
 c1.show()
-fun identity(x <generic>) { x }
+fun identity(x <generic>) <generic> { x }
 println(identity(42))
 println(identity("hello"))
 println(identity([1, 2, 3]))

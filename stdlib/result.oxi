@@ -1,4 +1,4 @@
-fun is_ok(v <generic>) {
+fun is_ok(v <generic>) <bool> {
     option {
         is_error(v) -> {
             False
@@ -9,9 +9,9 @@ fun is_ok(v <generic>) {
     }
 }
 
-fun is_err(v <generic>) { is_error(v) }
+fun is_err(v <generic>) <bool> { is_error(v) }
 
-fun unwrap_or(v <generic>, default <generic>) {
+fun unwrap_or(v <generic>, default <generic>) <generic> {
     option {
         is_error(v) -> {
             default
@@ -22,7 +22,7 @@ fun unwrap_or(v <generic>, default <generic>) {
     }
 }
 
-fun map_value(v <generic>, f <generic>) {
+fun map_value(v <generic>, f <generic>) <generic> {
     option {
         is_error(v) -> {
             v
@@ -33,7 +33,7 @@ fun map_value(v <generic>, f <generic>) {
     }
 }
 
-fun and_then(v <generic>, f <generic>) {
+fun and_then(v <generic>, f <generic>) <generic> {
     option {
         is_error(v) -> {
             v
@@ -44,7 +44,7 @@ fun and_then(v <generic>, f <generic>) {
     }
 }
 
-fun or_else(v <generic>, f <generic>) {
+fun or_else(v <generic>, f <generic>) <generic> {
     option {
         is_error(v) -> {
             f(v)
@@ -55,7 +55,7 @@ fun or_else(v <generic>, f <generic>) {
     }
 }
 
-fun ok_or(v <generic>, msg <str>) {
+fun ok_or(v <generic>, msg <str>) <generic> {
     option {
         v == None -> {
             <Error<none>>(msg)

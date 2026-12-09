@@ -1,11 +1,11 @@
-fun matches(pat <str>, text <str>) { __regex_match(pat, text) }
+fun matches(pat <str>, text <str>) <bool> { __regex_match(pat, text) }
 
-fun find(pat <str>, text <str>) { __regex_find(pat, text) }
+fun find(pat <str>, text <str>) <str> || <None> { __regex_find(pat, text) }
 
-fun find_all(pat <str>, text <str>) { __regex_find_all(pat, text) }
+fun find_all(pat <str>, text <str>) <array> { __regex_find_all(pat, text) }
 
-fun replace(pat <str>, text <str>, replacement <str>) { __regex_replace(pat, text, replacement) }
+fun replace(pat <str>, text <str>, replacement <str>) <str> { __regex_replace(pat, text, replacement) }
 
-fun split(pat <str>, text <str>) { __regex_split(pat, text) }
+fun split(pat <str>, text <str>) <array> { __regex_split(pat, text) }
 
-fun captures(pat <str>, text <str>) { __regex_captures(pat, text) }
+fun captures(pat <str>, text <str>) <array> || <None> { __regex_captures(pat, text) }

@@ -1,6 +1,6 @@
-fun union(a <set>, b <set>) { extend(copy(a), b) }
+fun union(a <set>, b <set>) <set> { extend(copy(a), b) }
 
-fun intersection(a <set>, b <set>) {
+fun intersection(a <set>, b <set>) <set> {
     result <set>
     each x in a {
         push(result, x) when has(b, x)
@@ -8,7 +8,7 @@ fun intersection(a <set>, b <set>) {
     result
 }
 
-fun difference(a <set>, b <set>) {
+fun difference(a <set>, b <set>) <set> {
     result <set>
     each x in a {
         push(result, x) unless has(b, x)
@@ -16,30 +16,30 @@ fun difference(a <set>, b <set>) {
     result
 }
 
-fun symmetric_difference(a <set>, b <set>) { union(difference(a, b), difference(b, a)) }
+fun symmetric_difference(a <set>, b <set>) <set> { union(difference(a, b), difference(b, a)) }
 
-fun is_subset(a <set>, b <set>) {
+fun is_subset(a <set>, b <set>) <bool> {
     each x in a {
         give False unless has(b, x)
     }
     True
 }
 
-fun is_superset(a <set>, b <set>) { is_subset(b, a) }
+fun is_superset(a <set>, b <set>) <bool> { is_subset(b, a) }
 
-fun is_disjoint(a <set>, b <set>) {
+fun is_disjoint(a <set>, b <set>) <bool> {
     each x in a {
         give False when has(b, x)
     }
     True
 }
 
-fun to_array(s <set>) {
+fun to_array(s <set>) <array> {
     result <array>
     extend(result, s)
 }
 
-fun filter(s <set>, pred <generic>) {
+fun filter(s <set>, pred <generic>) <set> {
     result <set>
     each x in s {
         push(result, x) when pred(x)
@@ -47,7 +47,7 @@ fun filter(s <set>, pred <generic>) {
     result
 }
 
-fun map(s <set>, f <generic>) {
+fun map(s <set>, f <generic>) <set> {
     result <set>
     each x in s {
         push(result, f(x))

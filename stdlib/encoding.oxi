@@ -1,11 +1,11 @@
-fun base64_encode(s <str>) { __base64_encode(s) }
+fun base64_encode(s <str>) <str> { __base64_encode(s) }
 
-fun base64_decode(s <str>) { __base64_decode(s) }
+fun base64_decode(s <str>) <str> || <Error> { __base64_decode(s) }
 
-fun hex_encode(s <str>) { __hex_encode(s) }
+fun hex_encode(s <str>) <str> { __hex_encode(s) }
 
-fun hex_decode(s <str>) { __hex_decode(s) }
+fun hex_decode(s <str>) <str> || <Error> { __hex_decode(s) }
 
-fun url_encode(s <str>) { __url_encode(s) }
+fun url_encode(s <str>) <str> { __url_encode(s) }
 
-fun url_decode(s <str>) { __url_decode(s) }
+fun url_decode(s <str>) <str> || <Error> { __url_decode(s) }

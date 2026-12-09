@@ -1,16 +1,16 @@
-fun join(parts <array>) { __path_join(parts) }
+fun join(parts <array>) <str> { __path_join(parts) }
 
-fun ext(p <str>) { __path_ext(p) }
+fun ext(p <str>) <str> { __path_ext(p) }
 
-fun filename(p <str>) { __path_filename(p) }
+fun filename(p <str>) <str> { __path_filename(p) }
 
-fun parent(p <str>) { __path_parent(p) }
+fun parent(p <str>) <str> { __path_parent(p) }
 
-fun stem(p <str>) { __path_stem(p) }
+fun stem(p <str>) <str> { __path_stem(p) }
 
-fun is_absolute(p <str>) { __path_is_absolute(p) }
+fun is_absolute(p <str>) <bool> { __path_is_absolute(p) }
 
-fun is_relative(p <str>) {
+fun is_relative(p <str>) <bool> {
     option {
         is_absolute(p) -> {
             False
@@ -21,6 +21,6 @@ fun is_relative(p <str>) {
     }
 }
 
-fun normalize(p <str>) { __path_normalize(p) }
+fun normalize(p <str>) <str> { __path_normalize(p) }
 
-fun is_within(base <str>, candidate <str>) { __path_is_within(base, candidate) }
+fun is_within(base <str>, candidate <str>) <bool> { __path_is_within(base, candidate) }

@@ -1,4 +1,4 @@
-fun fib(n) {
+fun fib(n) <int> {
     option {
         n < 2 -> {
             n

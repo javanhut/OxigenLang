@@ -2,15 +2,15 @@ introduce io
 introduce strings
 introduce array
 
-fun parse(s <str>) { __toml_parse(s) }
+fun parse(s <str>) <map> { __toml_parse(s) }
 
-fun stringify(val <map>) { __toml_stringify(val) }
+fun stringify(val <map>) <str> { __toml_stringify(val) }
 
-fun read(path <str>) { parse(io.read_file(path)) }
+fun read(path <str>) <map> { parse(io.read_file(path)) }
 
-fun write(path <str>, val <map>) { io.write_file(path, stringify(val)) }
+fun write(path <str>, val <map>) <None> || <Error> { io.write_file(path, stringify(val)) }
 
-fun get_in(tbl <map>, path <str>) {
+fun get_in(tbl <map>, path <str>) <generic> {
     parts := strings.split(path, ".")
     current := tbl
     i <int>
@@ -23,7 +23,7 @@ fun get_in(tbl <map>, path <str>) {
     current
 }
 
-fun set_in(tbl <map>, path <str>, val <generic>) {
+fun set_in(tbl <map>, path <str>, val <generic>) <map> {
     parts := strings.split(path, ".")
     give insert(tbl, parts[0], val) when len(parts) == 1
     first := parts[0]
@@ -39,7 +39,7 @@ fun set_in(tbl <map>, path <str>, val <generic>) {
     insert(tbl, first, set_in(child, rest, val))
 }
 
-fun del_in(tbl <map>, path <str>) {
+fun del_in(tbl <map>, path <str>) <map> {
     parts := strings.split(path, ".")
     give remove(tbl, parts[0]) when len(parts) == 1
     first := parts[0]
@@ -53,7 +53,7 @@ fun del_in(tbl <map>, path <str>) {
     insert(tbl, first, del_in(child, rest))
 }
 
-fun has_key_in(tbl <map>, path <str>) {
+fun has_key_in(tbl <map>, path <str>) <bool> {
     parts := strings.split(path, ".")
     current := tbl
     i <int>
@@ -66,14 +66,14 @@ fun has_key_in(tbl <map>, path <str>) {
     True
 }
 
-fun set_where(arr <array>, key <generic>, val <generic>, fields <map>) {
+fun set_where(arr <array>, key <generic>, val <generic>, fields <map>) <array> {
     found := array.find_where(arr, key, val)
     give push(arr, deep_merge(insert({}, key, val), fields)) when found == None
     deep_merge(found, fields)
     arr
 }
 
-fun merge(a <map>, b <map>) {
+fun merge(a <map>, b <map>) <map> {
     result := a
     b_keys := keys(b)
     i <int>
@@ -85,7 +85,7 @@ fun merge(a <map>, b <map>) {
     result
 }
 
-fun deep_merge(a <map>, b <map>) {
+fun deep_merge(a <map>, b <map>) <map> {
     result := a
     b_keys := keys(b)
     i <int>

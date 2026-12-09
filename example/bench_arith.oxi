@@ -1,4 +1,4 @@
-fun work(n) {
+fun work(n) <int> {
     option {
         n < 2 -> {
             n

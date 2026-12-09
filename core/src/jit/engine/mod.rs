@@ -783,6 +783,7 @@ impl JitInner {
                             | OpCode::Call
                             | OpCode::TypeWrap
                             | OpCode::RangeLimit
+                            | OpCode::CheckReturn
                     );
                     if !handles_own_flush && !virt_stack.is_empty() {
                         virt_stack.flush_to_memory(&mut builder, vm_val);
@@ -926,7 +927,86 @@ impl JitInner {
                             ip += 3;
                         }
                         OpCode::CheckReturn => {
-                            if slot_types.noop_check_return_ips.contains(&ip) {
+                            let idx = read_u16(code, ip + 1);
+                            // Proven statically, or proven here: an `IntSsa` /
+                            // `FloatSsa` top materialises as exactly an INTEGER /
+                            // FLOAT, so a check that accepts that type can't
+                            // fail. Skipping it also keeps the value in a
+                            // register instead of boxing it for the helper.
+                            let proven = match virt_stack.peek_at(0) {
+                                Some(VirtSlot::IntSsa(_)) => {
+                                    crate::compiler::slot_types::check_return_accepts(
+                                        chunk, idx, "INTEGER",
+                                    )
+                                }
+                                Some(VirtSlot::FloatSsa(_)) => {
+                                    crate::compiler::slot_types::check_return_accepts(
+                                        chunk, idx, "FLOAT",
+                                    )
+                                }
+                                _ => false,
+                            };
+                            if proven || slot_types.noop_check_return_ips.contains(&ip) {
+                                ip += 3;
+                                continue;
+                            }
+                            if !virt_stack.is_empty() {
+                                virt_stack.flush_to_memory(&mut builder, vm_val);
+                            }
+                            let accepts_int = crate::compiler::slot_types::check_return_accepts(
+                                chunk, idx, "INTEGER",
+                            );
+                            let accepts_float = crate::compiler::slot_types::check_return_accepts(
+                                chunk, idx, "FLOAT",
+                            );
+                            if accepts_int || accepts_float {
+                                // Inline fast path: the value is in memory, so test its
+                                // tag byte. An accepted int/float tag skips the helper;
+                                // anything else takes the helper, which either accepts
+                                // it (unions, structs, ...) or reports the mismatch.
+                                use cranelift_codegen::ir::MemFlagsData;
+                                use cranelift_codegen::ir::condcodes::IntCC;
+                                let flags = MemFlagsData::trusted();
+                                let stack_ptr = emit_load_stack_ptr(&mut builder, vm_val);
+                                let stack_len = emit_load_stack_len(&mut builder, vm_val);
+                                let value_size =
+                                    builder.ins().iconst(types::I64, VALUE_SIZE as i64);
+                                let one = builder.ins().iconst(types::I64, 1);
+                                let top_idx = builder.ins().isub(stack_len, one);
+                                let top_off = builder.ins().imul(top_idx, value_size);
+                                let top_addr = builder.ins().iadd(stack_ptr, top_off);
+                                let tag = builder.ins().load(types::I8, flags, top_addr, 0);
+                                let accepted_tag = |builder: &mut FunctionBuilder<'_>, t: u8| {
+                                    let c = builder.ins().iconst(types::I8, t as i64);
+                                    builder.ins().icmp(IntCC::Equal, tag, c)
+                                };
+                                let ok = match (accepts_int, accepts_float) {
+                                    (true, true) => {
+                                        let i = accepted_tag(&mut builder, VALUE_TAG_INTEGER);
+                                        let f = accepted_tag(&mut builder, VALUE_TAG_FLOAT);
+                                        builder.ins().bor(i, f)
+                                    }
+                                    (true, false) => accepted_tag(&mut builder, VALUE_TAG_INTEGER),
+                                    _ => accepted_tag(&mut builder, VALUE_TAG_FLOAT),
+                                };
+                                let slow_block = builder.create_block();
+                                let cont_block = builder.create_block();
+                                builder.ins().brif(ok, cont_block, &[], slow_block, &[]);
+
+                                builder.switch_to_block(slow_block);
+                                builder.seal_block(slow_block);
+                                // Stamp the line only on this path; don't update the
+                                // cache, since the fast path doesn't store it.
+                                emit_store_current_loc(&mut builder, own_frame_ptr, line, col);
+                                let idx_val = builder.ins().iconst(types::I32, idx as i64);
+                                let call =
+                                    builder.ins().call(refs.check_return, &[vm_val, idx_val]);
+                                let status = builder.inst_results(call)[0];
+                                emit_early_exit_on_err(&mut builder, exit_block, status);
+                                builder.ins().jump(cont_block, &[]);
+
+                                builder.switch_to_block(cont_block);
+                                builder.seal_block(cont_block);
                                 ip += 3;
                                 continue;
                             }
@@ -937,7 +1017,6 @@ impl JitInner {
                                 col,
                                 &mut last_emitted_loc,
                             );
-                            let idx = read_u16(code, ip + 1);
                             let idx_val = builder.ins().iconst(types::I32, idx as i64);
                             let call = builder.ins().call(refs.check_return, &[vm_val, idx_val]);
                             let status = builder.inst_results(call)[0];
@@ -4054,18 +4133,33 @@ fn params_admit_any_int(func: &Function) -> bool {
 /// ```
 ///
 /// Whether the upvalue holds an integer is checked by a guard at the call site.
+///
+/// A declared return type that accepts an int (`fun(y) <int> { x + y }`) adds
+/// `CheckReturn(t) 3` before `Return`. The inline path only runs when both
+/// operands are ints, so its result is an int and that check can't fail;
+/// any other operand takes the normal call, which runs the check.
 pub(crate) fn detect_inline_closure_upvalue_add(func: &Function) -> Option<u16> {
     if func.arity != 1 || !params_admit_any_int(func) {
         return None;
     }
     let code = &func.chunk.code;
-    if code.len() != 8 {
-        return None;
-    }
+    let return_at = match code.len() {
+        8 => 7,
+        11 if OpCode::from_byte(code[7]) == Some(OpCode::CheckReturn)
+            && crate::compiler::slot_types::check_return_accepts(
+                &func.chunk,
+                read_u16(code, 8),
+                "INTEGER",
+            ) =>
+        {
+            10
+        }
+        _ => return None,
+    };
     if OpCode::from_byte(code[0]) != Some(OpCode::GetUpvalue)
         || OpCode::from_byte(code[3]) != Some(OpCode::GetLocal)
         || OpCode::from_byte(code[6]) != Some(OpCode::Add)
-        || OpCode::from_byte(code[7]) != Some(OpCode::Return)
+        || OpCode::from_byte(code[return_at]) != Some(OpCode::Return)
     {
         return None;
     }
@@ -6576,4 +6670,62 @@ fn emit_inline_set_local(
     builder.ins().jump(cont_block, &[]);
 
     builder.switch_to_block(cont_block);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Compiles `source` and returns the first anonymous function nested in
+    /// its constant pools.
+    fn anonymous_function(source: &str) -> Function {
+        use crate::compiler::Compiler;
+        use crate::lexer::Lexer;
+        use crate::parser::Parser;
+
+        fn find(func: &Function) -> Option<Function> {
+            func.chunk.constants.iter().find_map(|c| {
+                let cl = c.as_closure()?;
+                if cl.function.name.is_none() {
+                    Some((*cl.function).clone())
+                } else {
+                    find(&cl.function)
+                }
+            })
+        }
+
+        let lexer = Lexer::new(source);
+        let mut parser = Parser::new(lexer, source);
+        let program = parser.parse_program();
+        assert!(parser.errors().is_empty(), "{}", parser.format_errors());
+        let top = Compiler::new().compile(&program).expect("compile");
+        find(&top).expect("anonymous function in constant pool")
+    }
+
+    #[test]
+    fn upvalue_add_closures_are_inline_candidates() {
+        for source in [
+            "fun mk(n <int>) { fun(x) { n + x } }",
+            "fun mk(n <int>) { fun(x) <int> { n + x } }",
+            "fun mk(n <int>) { fun(x <int>) <int> { n + x } }",
+        ] {
+            assert!(
+                detect_inline_closure_upvalue_add(&anonymous_function(source)).is_some(),
+                "not inlined: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_int_parameter_or_return_is_not_inlined() {
+        for source in [
+            "fun mk(n <int>) { fun(x <float>) { n + x } }",
+            "fun mk(n <int>) { fun(x) <float> { n + x } }",
+        ] {
+            assert!(
+                detect_inline_closure_upvalue_add(&anonymous_function(source)).is_none(),
+                "inlined: {source}"
+            );
+        }
+    }
 }

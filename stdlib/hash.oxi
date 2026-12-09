@@ -1,5 +1,5 @@
-fun sha256(s <str>) { __sha256(s) }
+fun sha256(s <str>) <str> { __sha256(s) }
 
-fun sha1(s <str>) { __sha1(s) }
+fun sha1(s <str>) <str> { __sha1(s) }
 
-fun md5(s <str>) { __md5(s) }
+fun md5(s <str>) <str> { __md5(s) }

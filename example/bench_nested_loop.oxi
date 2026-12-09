@@ -1,4 +1,4 @@
-fun nested_sum(n) {
+fun nested_sum(n) <int> {
     total := 0
     i := 1
     repeat when i <= n {

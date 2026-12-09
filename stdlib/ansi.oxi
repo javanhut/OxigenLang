@@ -27,20 +27,20 @@ enum ModCodes {
     Underline: "\e[4m"
 }
 
-fun add_color(string <str>, color <Enum>) {
+fun add_color(string <str>, color <Enum>) <str> {
     new_str <str> = "{color.value}{string}{ModCodes.Reset.value}"
     new_str
 }
 
-fun add_modifier(string <str>, modifer <ModCodes>) {
+fun add_modifier(string <str>, modifer <ModCodes>) <str> {
     new_str <str> = "{modifer.value}{string}{ModCodes.Reset.value}"
     new_str
 }
 
-fun clear_line() { "\r\e[K" }
+fun clear_line() <str> { "\r\e[K" }
 
-fun line_start() { "\r" }
+fun line_start() <str> { "\r" }
 
-fun hide_cursor() { "\e[?25l" }
+fun hide_cursor() <str> { "\e[?25l" }
 
-fun show_cursor() { "\e[?25h" }
+fun show_cursor() <str> { "\e[?25h" }

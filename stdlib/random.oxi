@@ -1,12 +1,12 @@
-fun rand_int(min <int>, max <int>) { __rand_int(min, max) }
+fun rand_int(min <int>, max <int>) <int> { __rand_int(min, max) }
 
-fun rand_float() { __rand_float() }
+fun rand_float() <float> { __rand_float() }
 
 fun seed(n <int>) { __rand_seed(n) }
 
-fun rand_bool() { __rand_int(0, 1) == 1 }
+fun rand_bool() <bool> { __rand_int(0, 1) == 1 }
 
-fun choice(arr <array>) {
+fun choice(arr <array>) <generic> {
     i <int> := __rand_int(0, len(arr) - 1)
     arr[i]
 }

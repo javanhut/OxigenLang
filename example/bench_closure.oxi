@@ -1,8 +1,8 @@
 fun make_adder(x) {
-    fun(y) { x + y }
+    fun(y) <int> { x + y }
 }
 
-fun run(n <int>) {
+fun run(n <int>) <int> {
     add5 := make_adder(5)
     total <int> := 0
     i <int> := 0

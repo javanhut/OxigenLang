@@ -1,4 +1,4 @@
-fun collatz_steps(n <int>) {
+fun collatz_steps(n <int>) <int> {
     steps <int> := 0
     repeat when n > 1 {
         option {
@@ -14,7 +14,7 @@ fun collatz_steps(n <int>) {
     steps
 }
 
-fun run(limit <int>) {
+fun run(limit <int>) <int> {
     total <int> := 0
     n <int> := 1
     repeat when n <= limit {
