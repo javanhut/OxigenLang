@@ -372,12 +372,12 @@ fn builtin_println(args: &[Value]) -> Value {
     Value::None
 }
 
-fn builtin_len(args: &[Value]) -> Value {
+pub(crate) fn builtin_len(args: &[Value]) -> Value {
     if args.len() != 1 {
         return Value::Error(rc_str("len() takes exactly 1 argument"));
     }
     match args[0].repr() {
-        ValueRepr::String(s) => Value::Integer(s.chars().count() as i64),
+        ValueRepr::String(s) => Value::Integer(s.char_len() as i64),
         ValueRepr::Array(a) => Value::Integer(a.borrow().len() as i64),
         ValueRepr::Tuple(t) => Value::Integer(t.len() as i64),
         ValueRepr::Map(m) => Value::Integer(m.borrow().len() as i64),
@@ -390,7 +390,11 @@ fn builtin_len(args: &[Value]) -> Value {
 }
 
 /// The error an in-place builtin returns for a collection `lock` made read-only.
+#[inline]
 fn locked_error(target: &Value, func: &str) -> Option<Value> {
+    if !target.is_locked() {
+        return None;
+    }
     target.locked_description().map(|what| {
         Value::Error(rc_str(format!(
             "{func}() cannot change {what}: `lock` makes a value permanently read-only; \
@@ -399,26 +403,34 @@ fn locked_error(target: &Value, func: &str) -> Option<Value> {
     })
 }
 
-fn builtin_push(args: &[Value]) -> Value {
+pub(crate) fn builtin_push(args: &[Value]) -> Value {
     if args.len() != 2 {
         return Value::Error(rc_str("push() takes exactly 2 arguments"));
     }
-    if let Some(e) = locked_error(&args[0], "push") {
-        return e;
+    push_value(&args[0], args[1].clone()).unwrap_or_else(|e| e)
+}
+
+/// `push(target, value)`: appends `value` to an array or adds it to a set,
+/// returning `target`, or the error value `push` reports.
+pub(crate) fn push_value(target: &Value, value: Value) -> Result<Value, Value> {
+    if let Some(e) = locked_error(target, "push") {
+        return Err(e);
     }
-    match args[0].repr() {
+    match target.repr() {
         ValueRepr::Array(arr) => {
-            arr.borrow_mut().push(args[1].clone());
-            args[0].clone()
+            arr.borrow_mut().push(value);
+            Ok(target.clone())
         }
         ValueRepr::Set(s) => {
-            if let Some(e) = non_hashable_key_error(&args[1], "set element") {
-                return e;
+            if let Some(e) = non_hashable_key_error(&value, "set element") {
+                return Err(e);
             }
-            s.borrow_mut().insert(args[1].clone());
-            args[0].clone()
+            s.borrow_mut().insert(value);
+            Ok(target.clone())
         }
-        _ => Value::Error(rc_str("push() requires an array or set as first argument")),
+        _ => Err(Value::Error(rc_str(
+            "push() requires an array or set as first argument",
+        ))),
     }
 }
 
@@ -446,7 +458,7 @@ fn elements_of(v: &Value, func: &str) -> Result<Vec<Value>, Value> {
     match v.repr() {
         ValueRepr::Array(a) => Ok(a.borrow().to_vec()),
         ValueRepr::Tuple(t) => Ok(t.to_vec()),
-        ValueRepr::Set(s) => Ok(s.borrow().items().to_vec()),
+        ValueRepr::Set(s) => Ok(s.borrow().iter().cloned().collect()),
         _ => Err(Value::Error(rc_str(format!(
             "{func}() needs an array, tuple or set of items, got {}",
             v.type_name()
@@ -580,7 +592,7 @@ fn builtin_extend(args: &[Value]) -> Value {
                     args[1].type_name()
                 )));
             };
-            let entries = other.borrow().entries().to_vec();
+            let entries: Vec<(Value, Value)> = other.borrow().iter().cloned().collect();
             let mut m = m.borrow_mut();
             for (k, v) in entries {
                 m.insert(k, v);
@@ -601,7 +613,7 @@ fn builtin_first(args: &[Value]) -> Value {
         return Value::Error(rc_str("first() takes exactly 1 argument"));
     }
     match args[0].repr() {
-        ValueRepr::Array(arr) => arr.borrow().first().cloned().unwrap_or(Value::None),
+        ValueRepr::Array(arr) => arr.borrow().first().unwrap_or(Value::None),
         _ => Value::Error(rc_str("first() requires an array")),
     }
 }
@@ -611,7 +623,7 @@ fn builtin_last(args: &[Value]) -> Value {
         return Value::Error(rc_str("last() takes exactly 1 argument"));
     }
     match args[0].repr() {
-        ValueRepr::Array(arr) => arr.borrow().last().cloned().unwrap_or(Value::None),
+        ValueRepr::Array(arr) => arr.borrow().last().unwrap_or(Value::None),
         _ => Value::Error(rc_str("last() requires an array")),
     }
 }
@@ -626,7 +638,7 @@ fn builtin_rest(args: &[Value]) -> Value {
             if borrowed.is_empty() {
                 Value::Array(Rc::new(RefCell::new(Vec::new().into())))
             } else {
-                Value::Array(Rc::new(RefCell::new(borrowed[1..].to_vec().into())))
+                Value::Array(Rc::new(RefCell::new(borrowed.slice(1, borrowed.len()))))
             }
         }
         _ => Value::Error(rc_str("rest() requires an array")),
@@ -640,14 +652,39 @@ fn builtin_type(args: &[Value]) -> Value {
     Value::String(rc_str(args[0].effective_type_name()))
 }
 
-fn builtin_str(args: &[Value]) -> Value {
+pub(crate) fn builtin_str(args: &[Value]) -> Value {
     if args.len() != 1 {
         return Value::Error(rc_str("str() takes exactly 1 argument"));
     }
     match args[0].repr() {
-        ValueRepr::Char(c) => Value::String(rc_str(c.to_string())),
+        ValueRepr::Char(c) => Value::String(crate::vm::value::OxStr::from_char(c)),
+        ValueRepr::Integer(n) => Value::String(int_to_str(n)),
+        ValueRepr::String(s) => Value::String(s.clone()),
         _ => Value::String(rc_str(format!("{}", args[0]))),
     }
+}
+
+/// `n` in decimal, written into a stack buffer and copied once into the string.
+pub(crate) fn int_to_str(n: i64) -> crate::vm::value::OxStr {
+    const DIGITS: &[u8; 10] = b"0123456789";
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    let mut rest = n.unsigned_abs();
+    loop {
+        pos -= 1;
+        buf[pos] = DIGITS[(rest % 10) as usize];
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    crate::vm::value::OxStr::new(
+        std::str::from_utf8(&buf[pos..]).expect("decimal digits and '-' are ASCII"),
+    )
 }
 
 fn builtin_int(args: &[Value]) -> Value {
@@ -868,7 +905,7 @@ fn builtin_insert(args: &[Value]) -> Value {
 
 /// `Some(error)` as a `Value::Error` when `v` cannot be a map key or set element.
 fn non_hashable_key_error(v: &Value, what: &str) -> Option<Value> {
-    if v.try_hash_key().is_some() {
+    if v.is_hashable() {
         return None;
     }
     Some(Value::Error(rc_str(format!(
@@ -894,7 +931,7 @@ fn builtin_remove(args: &[Value]) -> Value {
             args[0].clone()
         }
         ValueRepr::Array(arr) => {
-            let pos = arr.borrow().iter().position(|e| e == &args[1]);
+            let pos = arr.borrow().position(&args[1]);
             if let Some(p) = pos {
                 let removed = arr.borrow_mut().remove(p);
                 drop(removed);
@@ -915,7 +952,7 @@ fn builtin_has(args: &[Value]) -> Value {
     match args[0].repr() {
         ValueRepr::Map(m) => Value::Boolean(m.borrow().contains_key(&args[1])),
         ValueRepr::Set(s) => Value::Boolean(s.borrow().contains(&args[1])),
-        ValueRepr::Array(a) => Value::Boolean(a.borrow().iter().any(|e| e == &args[1])),
+        ValueRepr::Array(a) => Value::Boolean(a.borrow().position(&args[1]).is_some()),
         ValueRepr::Tuple(t) => Value::Boolean(t.iter().any(|e| e == &args[1])),
         ValueRepr::String(s) => match args[1].repr() {
             ValueRepr::String(sub) => Value::Boolean(s.contains(sub.as_str())),
@@ -1076,6 +1113,15 @@ fn builtin_join(args: &[Value]) -> Value {
         (Value::Array(arr), Value::String(sep)) => {
             use std::fmt::Write as _;
             let arr = arr.borrow();
+            if let Some(values) = arr.as_values()
+                && values.iter().all(|value| matches!(value, Value::String(_)))
+            {
+                let strings = values.iter().map(|value| match value {
+                    Value::String(text) => text,
+                    _ => unreachable!("checked all values above"),
+                });
+                return Value::String(crate::vm::value::OxStr::join(strings, sep));
+            }
             let mut result = String::new();
             for (i, v) in arr.iter().enumerate() {
                 if i > 0 {
@@ -1247,7 +1293,7 @@ fn builtin_sort(args: &[Value]) -> Value {
     match args[0].repr() {
         ValueRepr::Array(arr) => {
             let mut sorted = arr.borrow().clone();
-            sorted.sort_by(sort_order);
+            sorted.sort_values(sort_order);
             Value::Array(Rc::new(RefCell::new(sorted)))
         }
         _ => Value::Error(rc_str("__sort() requires an array")),
@@ -1431,12 +1477,12 @@ fn builtin_powf(args: &[Value]) -> Value {
     binary_f64(args, "__powf", f64::powf)
 }
 
-fn vm_hard_err(msg: impl Into<String>) -> Value {
+fn vm_hard_err(msg: impl AsRef<str>) -> Value {
     Value::Error(rc_str(msg))
 }
 
 /// A catchable (Error || Value) error for recoverable failures.
-fn vm_soft_err(msg: impl Into<String>, tag: &str) -> Value {
+fn vm_soft_err(msg: impl AsRef<str>, tag: &str) -> Value {
     Value::ErrorValue(Rc::new(ErrorValueData {
         msg: rc_str(msg),
         tag: Some(rc_str(tag)),
@@ -1517,7 +1563,7 @@ fn builtin_regex_replace(args: &[Value]) -> Value {
         vm_str_arg(&args[2]),
     ) {
         (Some(pat), Some(text), Some(rep)) => match vm_compile_re(pat, "__regex_replace") {
-            Ok(re) => Value::String(rc_str(re.replace_all(text, rep).into_owned())),
+            Ok(re) => Value::String(rc_str(re.replace_all(text, rep))),
             Err(e) => e,
         },
         _ => vm_hard_err("__regex_replace: expected (pattern, text, replacement) strings"),
@@ -1656,7 +1702,7 @@ fn builtin_hex_decode(args: &[Value]) -> Value {
 
 fn builtin_url_encode(args: &[Value]) -> Value {
     match args.first().and_then(vm_str_arg) {
-        Some(s) if args.len() == 1 => Value::String(rc_str(urlencoding::encode(s).into_owned())),
+        Some(s) if args.len() == 1 => Value::String(rc_str(urlencoding::encode(s))),
         _ => vm_hard_err("__url_encode: expected 1 string argument"),
     }
 }
@@ -1664,7 +1710,7 @@ fn builtin_url_encode(args: &[Value]) -> Value {
 fn builtin_url_decode(args: &[Value]) -> Value {
     match args.first().and_then(vm_str_arg) {
         Some(s) if args.len() == 1 => match urlencoding::decode(s) {
-            Ok(text) => Value::String(rc_str(text.into_owned())),
+            Ok(text) => Value::String(rc_str(&text)),
             Err(e) => vm_soft_err(format!("invalid url encoding: {}", e), "encoding"),
         },
         _ => vm_hard_err("__url_decode: expected 1 string argument"),
@@ -2820,7 +2866,7 @@ fn value_to_json_inner(val: &Value, open: &mut Vec<*const ()>) -> Result<String,
             let items: Result<Vec<String>, String> = arr
                 .borrow()
                 .iter()
-                .map(|v| value_to_json(v, open))
+                .map(|v| value_to_json(&v, open))
                 .collect();
             Ok(format!("[{}]", items?.join(",")))
         }
@@ -2928,7 +2974,7 @@ fn value_to_toml(val: &Value) -> Result<toml::Value, String> {
         ValueRepr::Char(c) => Ok(toml::Value::String(c.to_string())),
         ValueRepr::Array(arr) => {
             let items: Result<Vec<toml::Value>, String> =
-                arr.borrow().iter().map(value_to_toml).collect();
+                arr.borrow().iter().map(|v| value_to_toml(&v)).collect();
             Ok(toml::Value::Array(items?))
         }
         ValueRepr::Tuple(t) => {
@@ -3379,5 +3425,17 @@ fn builtin_net_udp_receive(args: &[Value]) -> Value {
             vec![Value::String(rc_str(data)), Value::String(rc_str(addr))].into(),
         )),
         Err(e) => Value::Error(rc_str(e)),
+    }
+}
+
+#[cfg(test)]
+mod int_to_str_tests {
+    use super::int_to_str;
+
+    #[test]
+    fn matches_display_at_the_edges() {
+        for n in [0, 7, -7, 10, -10, 1234567890, i64::MAX, i64::MIN] {
+            assert_eq!(int_to_str(n).as_str(), n.to_string());
+        }
     }
 }

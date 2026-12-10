@@ -1,6 +1,6 @@
 # OxigenLang Data Types
 
-OxigenLang supports a rich set of data types for building expressive programs. The language is dynamically typed by default, but offers optional type annotations to lock a variable's type. See the [Type System](type_system.md) guide for details on type annotations.
+OxigenLang supports a rich set of data types for building expressive programs. The language is hybrid typed: untyped variables work like Python, and type annotations lock a variable's type with static-style rules. See the [Type System](type_system.md) guide for details on type annotations.
 
 ## Primitive Types
 

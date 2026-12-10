@@ -1,0 +1,10 @@
+fun walk(depth <int>, seed <int>) <int> {
+    pair := [seed + 1, seed + 2]
+    option {
+        depth == 0 -> {
+            give pair[0] + pair[1]
+        }
+    }
+    walk(depth - 1, pair[0]) + walk(depth - 1, pair[1])
+}
+println(walk(18, 0))

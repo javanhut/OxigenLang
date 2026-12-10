@@ -259,6 +259,25 @@ time_one() {
 # samples accumulate in a per-variant samples file; at the end we
 # emit a hyperfine-shaped JSON so the existing summarizer keeps
 # working without changes.
+# Peak resident set size, in KiB, of one run of the command. Uses the
+# system `time` (BSD `-l` reports bytes, GNU `-v` reports KiB); prints 0
+# when neither is available.
+rss_one() {
+    local cmd_str="$*"
+    local out
+    out="$(mktemp)"
+    if [[ "$(uname)" == "Darwin" ]]; then
+        eval "/usr/bin/time -l -o '$out' $cmd_str" >/dev/null 2>&1 || true
+        awk '/maximum resident set size/ { printf "%d", $1 / 1024; found=1 } END { if (!found) printf "0" }' "$out"
+    elif /usr/bin/time -v true >/dev/null 2>&1; then
+        eval "/usr/bin/time -v -o '$out' $cmd_str" >/dev/null 2>&1 || true
+        awk -F: '/Maximum resident set size/ { printf "%d", $2 + 0; found=1 } END { if (!found) printf "0" }' "$out"
+    else
+        printf "0"
+    fi
+    rm -f "$out"
+}
+
 run_one_benchmark() {
     local stem=$1
     local oxi_file="$BENCH_DIR/$stem.oxi"
@@ -339,6 +358,14 @@ run_one_benchmark() {
     done
     echo
 
+    local rss_kb=()
+    printf "  memory:"
+    for ((i=0; i<n_variants; i++)); do
+        rss_kb+=("$(rss_one "${specs[$i]#*$'\t'}")")
+        printf " %d" "$((i + 1))"
+    done
+    echo
+
     # ── Per-variant stats + hyperfine-shape JSON ──
     {
         echo '{'
@@ -402,7 +429,8 @@ run_one_benchmark() {
       "median": ${median_v},
       "min": ${min_v},
       "max": ${max_v},
-      "times": ${times_v}
+      "times": ${times_v},
+      "max_rss_kb": ${rss_kb[$i]}
     }${trailing_comma}
 EOF
             # One-line summary to stdout so the user sees per-bench
@@ -460,6 +488,31 @@ summarize_one() {
             (($python / $jit) | fmtx),
             (if $bun  == null then "-" else (($bun  / $jit) | fmtx) end),
             (if $node == null then "-" else (($node / $jit) | fmtx) end)
+          ]
+        | @tsv
+    ' "$out_json"
+}
+
+# Peak memory row: stem, then peak RSS in MiB for oxigen --jit, python,
+# bun and node, then python/oxigen. Missing runtimes or measurements show "-".
+summarize_memory() {
+    local stem=$1
+    local out_json="$REPORT_DIR/${stem}.native.json"
+    jq -r --arg stem "$stem" '
+        def mib: if . == null or . == 0 then null else (. / 1024 * 10 | round / 10) end;
+        def show: if . == null then "-" else tostring end;
+        def by_name($n): [.results[] | select(.command | startswith($n))][0];
+        (by_name("oxigen --jit").max_rss_kb | mib) as $oxi
+        | (by_name("python3").max_rss_kb | mib)    as $py
+        | (by_name("bun (ts)")  | if . == null then null else (.max_rss_kb | mib) end) as $bun
+        | (by_name("node (ts)") | if . == null then null else (.max_rss_kb | mib) end) as $node
+        | [
+            $stem,
+            ($oxi | show),
+            ($py | show),
+            ($bun | show),
+            ($node | show),
+            (if $oxi == null or $py == null then "-" else (($py / $oxi * 100 | round / 100 | tostring) + "x") end)
           ]
         | @tsv
     ' "$out_json"
@@ -602,6 +655,18 @@ latest_md="$REPORT_DIR/latest-native.md"
     # Step 0: JIT min vs p50 for the under-10ms pass criterion. A bench
     # passes when `min < 10` AND `p50 < ~11` — guards against celebrating
     # a thermally lucky outlier.
+    echo "## Peak memory (MiB)"
+    echo
+    echo "Peak resident set size of one run per variant. \`py / oxi\` above"
+    echo "1.00 means Oxigen used less memory than Python."
+    echo
+    echo "| benchmark | oxigen --jit | python | bun (ts) | node (ts) | py / oxi |"
+    echo "| --- | ---: | ---: | ---: | ---: | ---: |"
+    for stem in "${benchmarks[@]}"; do
+        summarize_memory "$stem" \
+            | awk -F'\t' '{printf "| %s | %s | %s | %s | %s | %s |\n", $1,$2,$3,$4,$5,$6}'
+    done
+    echo
     echo "## JIT min / p50 (ms)"
     echo
     echo "| benchmark | jit min | jit p50 |"

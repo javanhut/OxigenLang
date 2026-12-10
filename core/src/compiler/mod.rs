@@ -1882,6 +1882,7 @@ impl Compiler {
                         (i, 0, e, l)
                     } else {
                         self.compile_expression(iterable);
+                        self.emit_op(OpCode::IterPrep, line);
                         self.add_local(
                             LOOP_ITERABLE,
                             BindingKind::ImmutableConstant {

@@ -1,0 +1,20 @@
+introduce array
+
+fun run(n <int>, cutoff <int>) <int> {
+    items <array>
+    i := 0
+    repeat when i < 1024 {
+        push(items, i)
+        i = i + 1
+    }
+    fun keep(x <int>) <bool> { x > cutoff }
+    total := 0
+    round := 0
+    repeat when round < n {
+        round = round + 1
+        result := array.filter(items, keep)
+        total = total + len(result) + result[10]
+    }
+    total
+}
+println(run(1000, 300))

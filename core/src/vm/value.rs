@@ -5,6 +5,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
+pub use crate::vm::array::ArrayStore;
+pub use crate::vm::oxstr::OxStr;
+
 /// Built-in function signature for the VM.
 pub type BuiltinFn = fn(&[Value]) -> Value;
 
@@ -19,6 +22,12 @@ pub const VALUE_TAG_CLOSURE: u8 = 12;
 pub const VALUE_TAG_STRUCT_INSTANCE: u8 = 15;
 /// Numeric tag of `Value::None`, the seventh variant under the `#[repr(u8)]` layout. Pinned by `value_none_tag_is_pinned`.
 pub const VALUE_TAG_NONE: u8 = 6;
+/// Numeric tag of `Value::String`. Pinned by `value_string_and_builtin_tags_are_pinned`.
+pub const VALUE_TAG_STRING: u8 = 7;
+#[cfg(feature = "jit")]
+pub(crate) const VALUE_TAG_ARRAY: u8 = 8;
+/// Numeric tag of `Value::Builtin`. Pinned by `value_string_and_builtin_tags_are_pinned`.
+pub const VALUE_TAG_BUILTIN: u8 = 13;
 
 /// Byte offset of the i64 payload inside a `Value::Integer(i64)`: the discriminant occupies byte 0 and the payload is aligned to 8.
 pub const VALUE_INT_PAYLOAD_OFFSET: usize = 8;
@@ -73,6 +82,14 @@ mod layout_tests {
         let payload_f = unsafe { *ptr_f.add(1) };
         assert_eq!(tag_f, 3);
         assert_eq!(payload_f, 0, "Boolean(false) payload byte must be 0");
+    }
+
+    /// The `Value::String` and `Value::Builtin` tags match the pinned constants.
+    #[test]
+    fn value_string_and_builtin_tags_are_pinned() {
+        assert_eq!(Value::String(OxStr::default()).tag(), VALUE_TAG_STRING);
+        let builtin: BuiltinFn = |_| Value::None;
+        assert_eq!(Value::Builtin(builtin).tag(), VALUE_TAG_BUILTIN);
     }
 
     /// The `Value::None` tag byte matches the pinned constant.
@@ -165,14 +182,15 @@ mod layout_tests {
         let dict = Rc::new(HashMap::from([("x".to_string(), Value::Integer(1))]));
         let mg = ModuleGlobals::from(Some(Rc::clone(&dict)));
 
-        let first_word =
-            unsafe { *(&mg as *const ModuleGlobals as *const *const HashMap<String, Value>) };
+        let first_word = unsafe { *(&mg as *const ModuleGlobals as *const *const ModuleScope) };
+        let scope = mg.scope().unwrap();
         assert_eq!(
             first_word,
-            Rc::as_ptr(&dict),
+            Rc::as_ptr(&scope),
             "raw view must be at offset 0"
         );
-        assert_eq!(first_word, mg.as_ptr());
+        assert_eq!(first_word, mg.scope_ptr());
+        assert_eq!(mg.as_ptr(), Rc::as_ptr(&dict));
         assert!(mg.get().unwrap().contains_key("x"));
 
         mg.set(None);
@@ -220,6 +238,61 @@ mod layout_tests {
         assert_eq!(restored, before, "drop must restore the strong count");
     }
 
+    #[cfg(feature = "jit")]
+    #[test]
+    fn compact_array_and_borrow_layout_is_pinned() {
+        let cell = Rc::new(RefCell::new(ArrayStore::from_ints(vec![41, 42])));
+        let value = Value::Array(Rc::clone(&cell));
+        assert_eq!(value.tag(), VALUE_TAG_ARRAY);
+        let value_ptr = std::ptr::from_ref(&value).cast::<u8>();
+        unsafe {
+            let rc = value_ptr
+                .add(VALUE_INT_PAYLOAD_OFFSET)
+                .cast::<*const u8>()
+                .read();
+            let cell_ptr = rc.add(RC_VALUE_OFFSET);
+            assert_eq!(cell_ptr, Rc::as_ptr(&cell).cast::<u8>());
+            let header = cell_ptr.add(REF_CELL_VALUE_OFFSET);
+            assert_eq!(header, cell.as_ptr().cast::<u8>());
+            let borrow = cell_ptr.cast::<isize>();
+            assert_eq!(borrow.read(), 0);
+            {
+                let read = cell.borrow();
+                assert_eq!(borrow.read(), 1);
+                assert_eq!(
+                    header.offset(ArrayStore::TAG_OFFSET as isize).read(),
+                    ArrayStore::INT_TAG as u8
+                );
+                let ptr = header
+                    .offset(ArrayStore::INT_PTR_OFFSET as isize)
+                    .cast::<*const i64>()
+                    .read();
+                let len = header
+                    .offset(ArrayStore::INT_LEN_OFFSET as isize)
+                    .cast::<usize>()
+                    .read();
+                let cap = header
+                    .offset(ArrayStore::INT_CAP_OFFSET as isize)
+                    .cast::<usize>()
+                    .read();
+                assert_eq!(
+                    std::slice::from_raw_parts(ptr, len),
+                    read.as_ints().unwrap()
+                );
+                assert!(cap >= len);
+            }
+            let mut write = cell.borrow_mut();
+            assert_eq!(borrow.read(), -1);
+            write.lock();
+            assert_eq!(header.offset(ArrayStore::LOCK_OFFSET as isize).read(), 1);
+            write.set(0, Value::None);
+            assert_ne!(
+                header.offset(ArrayStore::TAG_OFFSET as isize).read(),
+                ArrayStore::INT_TAG as u8
+            );
+        }
+    }
+
     /// The field buffer pointer sits at a constant byte offset in `ObjStructInstance.fields.ptr`.
     #[test]
     fn struct_instance_fields_layout_is_pinned() {
@@ -250,7 +323,6 @@ mod layout_tests {
             module_globals: crate::vm::value::ModuleGlobals::none(),
         });
         let inst = ObjStructInstance::new(
-            "Pair".to_string(),
             vec![Value::Integer(0xAAAA), Value::Integer(0xBBBB)],
             layout,
             def,
@@ -293,6 +365,7 @@ pub struct ValueVec(pub Vec<Value>, pub LockFlag);
 /// Set on a collection that `lock` made read-only. Cloning the contents (as
 /// `copy`, slicing and concatenation do) gives an unlocked copy, and the flag
 /// never affects equality.
+#[repr(transparent)]
 #[derive(Default, Debug)]
 pub struct LockFlag(bool);
 
@@ -415,7 +488,7 @@ pub(crate) fn drop_values(mut pending: Vec<Value>) {
         match value {
             Value::Array(rc) => {
                 if let Ok(cell) = Rc::try_unwrap(rc) {
-                    pending.append(&mut cell.into_inner().0);
+                    cell.into_inner().drain_into(&mut pending);
                 }
             }
             Value::Tuple(rc) => {
@@ -467,8 +540,8 @@ pub enum Value {
     Uint(u64),
     None,
 
-    String(Rc<String>),
-    Array(Rc<RefCell<ValueVec>>),
+    String(OxStr),
+    Array(Rc<RefCell<ArrayStore>>),
     Tuple(Rc<ValueVec>),
     Map(Rc<RefCell<crate::vm::collections::OxMap>>),
     Set(Rc<RefCell<crate::vm::collections::OxSet>>),
@@ -491,7 +564,7 @@ pub enum Value {
     /// Value(...) wrapper (success side of error handling)
     Wrapped(Rc<Value>),
     /// Terminal error — stops execution.
-    Error(Rc<String>),
+    Error(OxStr),
 
     /// A Rust closure the host registered (see `VM::register_native`).
     Native(Rc<NativeFunction>),
@@ -536,8 +609,8 @@ pub enum ValueRepr<'a> {
     Byte(u8),
     Uint(u64),
     None,
-    String(&'a Rc<String>),
-    Array(&'a Rc<RefCell<ValueVec>>),
+    String(&'a OxStr),
+    Array(&'a Rc<RefCell<ArrayStore>>),
     Tuple(&'a Rc<ValueVec>),
     Map(&'a Rc<RefCell<crate::vm::collections::OxMap>>),
     Set(&'a Rc<RefCell<crate::vm::collections::OxSet>>),
@@ -550,7 +623,7 @@ pub enum ValueRepr<'a> {
     Module(&'a Rc<ObjModule>),
     ErrorValue(&'a Rc<ErrorValueData>),
     Wrapped(&'a Rc<Value>),
-    Error(&'a Rc<String>),
+    Error(&'a OxStr),
     Task(&'a Rc<crate::concurrent::TaskHandle>),
     Native(&'a Rc<NativeFunction>),
     Host(&'a Rc<HostValue>),
@@ -560,14 +633,14 @@ pub enum ValueRepr<'a> {
 /// Boxed payload of `Value::ErrorValue`.
 #[derive(Debug, Clone)]
 pub struct ErrorValueData {
-    pub msg: Rc<String>,
-    pub tag: Option<Rc<String>>,
+    pub msg: OxStr,
+    pub tag: Option<OxStr>,
 }
 
-/// Helper to produce `Rc<String>` from anything that can be turned into a `String`.
+/// A new `OxStr` holding a copy of `s`.
 #[inline]
-pub fn rc_str(s: impl Into<String>) -> Rc<String> {
-    Rc::new(s.into())
+pub fn rc_str(s: impl AsRef<str>) -> OxStr {
+    OxStr::new(s.as_ref())
 }
 
 /// The file a function's code was compiled from.
@@ -696,34 +769,93 @@ pub struct LocalInfo {
     pub type_constraint: Option<String>,
 }
 
-/// The globals of the module a closure or struct def was defined in: the scope its free names resolve against. `None` for definitions in the main script, which resolve against the VM's own globals.
-///
-/// Tagged once the module finishes loading (`VM::import_module`). `ptr` mirrors `rc` as a raw pointer at offset 0 (`#[repr(C)]`); `set` is the only writer.
+/// An immutable module symbol table shared by its closures and structs.
+#[repr(C)]
+#[derive(Debug)]
+pub(crate) struct ModuleScope {
+    pub(crate) slots: crate::vm::globals::GlobalTable,
+    exports: Rc<HashMap<String, Value>>,
+}
+
+impl ModuleScope {
+    #[cfg(feature = "jit")]
+    pub(crate) const TAG_OFFSET: i32 =
+        (std::mem::offset_of!(Self, slots) + crate::vm::globals::GlobalTable::OFFSET_TAG) as i32;
+
+    pub(crate) fn from_slots(slots: crate::vm::globals::GlobalTable) -> Self {
+        let exports = Rc::new(
+            slots
+                .iter()
+                .map(|(name, v)| (name.to_owned(), v.clone()))
+                .collect(),
+        );
+        Self { slots, exports }
+    }
+
+    fn from_exports(exports: Rc<HashMap<String, Value>>) -> Self {
+        let mut slots = crate::vm::globals::GlobalTable::new();
+        for (name, value) in exports.iter() {
+            slots.put(name, value.clone());
+        }
+        Self { slots, exports }
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<&Value> {
+        self.slots.get(name)
+    }
+}
+
+/// The globals of the module a closure or struct was defined in. The
+/// pointer at offset zero is the view used by generated code.
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct ModuleGlobals {
-    ptr: Cell<*const HashMap<String, Value>>,
-    rc: RefCell<Option<Rc<HashMap<String, Value>>>>,
+    ptr: Cell<*const ModuleScope>,
+    scope: RefCell<Option<Rc<ModuleScope>>>,
 }
 
 impl ModuleGlobals {
-    /// Defined in the main script — no owning module.
     pub fn none() -> Self {
         Self::default()
     }
 
     pub fn get(&self) -> Option<Rc<HashMap<String, Value>>> {
-        self.rc.borrow().clone()
+        self.scope
+            .borrow()
+            .as_ref()
+            .map(|scope| Rc::clone(&scope.exports))
     }
 
     pub fn set(&self, globals: Option<Rc<HashMap<String, Value>>>) {
-        self.ptr
-            .set(globals.as_ref().map_or(std::ptr::null(), Rc::as_ptr));
-        *self.rc.borrow_mut() = globals;
+        self.set_scope(globals.map(|exports| Rc::new(ModuleScope::from_exports(exports))));
     }
 
-    /// Raw view for the JIT, which stores it into a `JitFrame`. Null = none.
     pub fn as_ptr(&self) -> *const HashMap<String, Value> {
+        self.scope
+            .borrow()
+            .as_ref()
+            .map_or(std::ptr::null(), |scope| Rc::as_ptr(&scope.exports))
+    }
+
+    pub(crate) fn scope(&self) -> Option<Rc<ModuleScope>> {
+        self.scope.borrow().clone()
+    }
+
+    pub(crate) fn set_scope(&self, scope: Option<Rc<ModuleScope>>) {
+        // Acquire the mutable borrow before changing the raw mirror.
+        let mut stored = self.scope.borrow_mut();
+        self.ptr
+            .set(scope.as_ref().map_or(std::ptr::null(), Rc::as_ptr));
+        *stored = scope;
+    }
+
+    pub(crate) fn from_scope(scope: Option<Rc<ModuleScope>>) -> Self {
+        let globals = Self::none();
+        globals.set_scope(scope);
+        globals
+    }
+
+    pub(crate) fn scope_ptr(&self) -> *const ModuleScope {
         self.ptr.get()
     }
 }
@@ -736,7 +868,6 @@ impl From<Option<Rc<HashMap<String, Value>>>> for ModuleGlobals {
     }
 }
 
-/// A closure: a compiled function + captured upvalues.
 #[derive(Debug)]
 pub struct ObjClosure {
     pub function: Rc<Function>,
@@ -869,36 +1000,47 @@ pub struct InstanceFields {
 #[derive(Debug)]
 pub struct ObjStructInstance {
     pub fields: InstanceFields,
-    pub struct_name: String,
-    /// Reference to the resolved layout so field indices stay correct.
-    pub layout: std::rc::Rc<FieldLayout>,
-    /// Direct reference to the struct def.
+    /// The struct def, which also owns the name and the field layout.
     pub def: std::rc::Rc<ObjStructDef>,
     /// Set by `lock`: every field write is refused.
     pub locked: std::cell::Cell<bool>,
 }
 
 impl ObjStructInstance {
-    /// Build a new instance from a `Vec<Value>` of fields. Takes ownership
-    /// of the Vec's heap allocation — it will be freed in `Drop`.
+    /// Build a new instance from a `Vec<Value>` of fields laid out by
+    /// `layout`, which becomes `def`'s layout if `def` has none yet. Takes
+    /// ownership of the Vec's heap allocation — it will be freed in `Drop`.
     #[inline]
     pub fn new(
-        struct_name: String,
         fields: Vec<Value>,
         layout: std::rc::Rc<FieldLayout>,
         def: std::rc::Rc<ObjStructDef>,
     ) -> Self {
+        def.layout.get_or_init(|| layout);
         let mut v = std::mem::ManuallyDrop::new(fields);
         let ptr = v.as_mut_ptr();
         let len = v.len() as u32;
         let cap = v.capacity() as u32;
         ObjStructInstance {
             fields: InstanceFields { ptr, len, cap },
-            struct_name,
-            layout,
             def,
             locked: std::cell::Cell::new(false),
         }
+    }
+
+    /// The struct's name.
+    #[inline(always)]
+    pub fn struct_name(&self) -> &str {
+        &self.def.name
+    }
+
+    /// The flattened field layout, set on the def before any instance exists.
+    #[inline(always)]
+    pub fn layout(&self) -> &FieldLayout {
+        self.def
+            .layout
+            .get()
+            .expect("ObjStructInstance::new sets the def's layout")
     }
 
     /// Immutable view of all field slots. Used for equality, formatting,
@@ -982,36 +1124,83 @@ pub struct ObjEnumDef {
     pub variants: Vec<VmEnumVariantDef>,
 }
 
-#[derive(Debug, Clone)]
-pub enum VmEnumPayload {
-    Unit(Option<Value>),
-    Tuple(Vec<Value>),
-    Struct(Vec<(String, Value)>),
+/// A read-only view of an enum instance's payload, shaped by its variant.
+#[derive(Debug, Clone, Copy)]
+pub enum VmEnumPayload<'a> {
+    /// A unit variant and its declared value, if any.
+    Unit(Option<&'a Value>),
+    Tuple(&'a [Value]),
+    /// Field names and values, both in declaration order.
+    Struct(&'a [String], &'a [Value]),
 }
 
+/// An enum value: its def, which variant it is, and the variant's payload
+/// values (in declaration order for struct variants, empty for unit ones).
 #[derive(Debug)]
 pub struct ObjEnumInstance {
-    pub enum_name: String,
-    pub variant_name: String,
-    pub payload: VmEnumPayload,
+    pub def: Rc<ObjEnumDef>,
+    variant: u32,
+    values: Box<[Value]>,
 }
 
 impl ObjEnumInstance {
-    /// Move the payload's values into `out`, leaving a unit payload.
-    pub(crate) fn take_payload_into(&mut self, out: &mut Vec<Value>) {
-        match std::mem::replace(&mut self.payload, VmEnumPayload::Unit(None)) {
-            VmEnumPayload::Unit(v) => out.extend(v),
-            VmEnumPayload::Tuple(vs) => out.extend(vs),
-            VmEnumPayload::Struct(fields) => out.extend(fields.into_iter().map(|(_, v)| v)),
+    /// Variant `variant` of `def` carrying `values`.
+    pub fn new(def: Rc<ObjEnumDef>, variant: usize, values: Vec<Value>) -> Self {
+        assert!(variant < def.variants.len(), "variant index out of range");
+        ObjEnumInstance {
+            def,
+            variant: variant as u32,
+            values: values.into_boxed_slice(),
         }
+    }
+
+    #[inline]
+    pub fn enum_name(&self) -> &str {
+        &self.def.name
+    }
+
+    #[inline]
+    pub fn variant_def(&self) -> &VmEnumVariantDef {
+        &self.def.variants[self.variant as usize]
+    }
+
+    #[inline]
+    pub fn variant_index(&self) -> usize {
+        self.variant as usize
+    }
+
+    #[inline]
+    pub fn variant_name(&self) -> &str {
+        &self.variant_def().name
+    }
+
+    /// The payload values: tuple elements or struct fields in declaration
+    /// order, none for a unit variant.
+    #[inline]
+    pub fn values(&self) -> &[Value] {
+        &self.values
+    }
+
+    /// The payload, shaped by the variant.
+    pub fn payload(&self) -> VmEnumPayload<'_> {
+        match &self.variant_def().kind {
+            VmEnumVariantKind::Unit(v) => VmEnumPayload::Unit(v.as_ref()),
+            VmEnumVariantKind::Tuple(_) => VmEnumPayload::Tuple(&self.values),
+            VmEnumVariantKind::Struct(names) => VmEnumPayload::Struct(names, &self.values),
+        }
+    }
+
+    /// Move the payload's values into `out`, leaving none.
+    pub(crate) fn take_payload_into(&mut self, out: &mut Vec<Value>) {
+        out.extend(std::mem::take(&mut self.values).into_vec());
     }
 }
 
 impl Drop for ObjEnumInstance {
     fn drop(&mut self) {
-        let mut payload = Vec::new();
-        self.take_payload_into(&mut payload);
-        if payload.iter().any(Value::may_own_values) {
+        if self.values.iter().any(Value::may_own_values) {
+            let mut payload = Vec::new();
+            self.take_payload_into(&mut payload);
             drop_nested(payload);
         }
     }
@@ -1021,9 +1210,33 @@ impl Drop for ObjEnumInstance {
 #[derive(Debug)]
 pub struct ObjModule {
     pub name: String,
+    pub(crate) scope: Rc<ModuleScope>,
     pub globals: Rc<HashMap<String, Value>>,
     /// Names the module declared with `hide`. They stay in `globals` but are refused across the module boundary: `mod.name` and `introduce {name} from mod` both refuse.
     pub hidden: std::collections::HashSet<String>,
+}
+
+impl ObjModule {
+    pub fn new(
+        name: String,
+        globals: Rc<HashMap<String, Value>>,
+        hidden: std::collections::HashSet<String>,
+    ) -> Self {
+        Self::with_scope(name, Rc::new(ModuleScope::from_exports(globals)), hidden)
+    }
+
+    pub(crate) fn with_scope(
+        name: String,
+        scope: Rc<ModuleScope>,
+        hidden: std::collections::HashSet<String>,
+    ) -> Self {
+        Self {
+            name,
+            globals: Rc::clone(&scope.exports),
+            scope,
+            hidden,
+        }
+    }
 }
 
 impl Value {
@@ -1106,7 +1319,7 @@ impl Value {
         matches!(self, Value::None)
     }
     #[inline]
-    pub fn as_string(&self) -> Option<&Rc<String>> {
+    pub fn as_string(&self) -> Option<&OxStr> {
         if let Value::String(s) = self {
             Some(s)
         } else {
@@ -1118,7 +1331,7 @@ impl Value {
     /// or not lockable.
     pub fn is_locked(&self) -> bool {
         match self {
-            Value::Array(a) => a.borrow().1.is_set(),
+            Value::Array(a) => a.borrow().is_locked(),
             Value::Map(m) => m.borrow().is_locked(),
             Value::Set(s) => s.borrow().is_locked(),
             Value::StructInstance(inst) => inst.locked.get(),
@@ -1131,7 +1344,7 @@ impl Value {
     /// rebuilt locked already.
     pub fn mark_locked(&self) {
         match self {
-            Value::Array(a) => a.borrow_mut().1.set(),
+            Value::Array(a) => a.borrow_mut().lock(),
             Value::Map(m) => m.borrow_mut().lock(),
             Value::Set(s) => s.borrow_mut().lock(),
             Value::StructInstance(inst) => inst.locked.set(true),
@@ -1146,13 +1359,13 @@ impl Value {
             return None;
         }
         Some(match self {
-            Value::StructInstance(inst) => format!("a locked `{}`", inst.struct_name),
+            Value::StructInstance(inst) => format!("a locked `{}`", inst.struct_name()),
             other => format!("a locked {}", other.type_name().to_lowercase()),
         })
     }
 
     #[inline]
-    pub fn as_array(&self) -> Option<&Rc<RefCell<ValueVec>>> {
+    pub fn as_array(&self) -> Option<&Rc<RefCell<ArrayStore>>> {
         if let Value::Array(a) = self {
             Some(a)
         } else {
@@ -1256,7 +1469,7 @@ impl Value {
         }
     }
     #[inline]
-    pub fn as_error_string(&self) -> Option<&Rc<String>> {
+    pub fn as_error_string(&self) -> Option<&OxStr> {
         if let Value::Error(s) = self {
             Some(s)
         } else {
@@ -1386,29 +1599,35 @@ impl Value {
     pub fn effective_type_is(&self, expected: &str) -> bool {
         use crate::vm::type_matches;
         match self {
-            Value::StructInstance(inst) => type_matches(expected, &inst.struct_name),
+            Value::StructInstance(inst) => type_matches(expected, inst.struct_name()),
             Value::ErrorValue(data) => match &data.tag {
                 Some(_) => type_matches(expected, &self.effective_type_name()),
                 None => type_matches(expected, "ERROR"),
             },
             Value::Wrapped(_) => type_matches(expected, "VALUE"),
             Value::EnumDef(d) => type_matches(expected, &d.name),
-            Value::EnumInstance(i) => type_matches(expected, &i.enum_name),
+            Value::EnumInstance(i) => type_matches(expected, i.enum_name()),
             Value::Host(h) => type_matches(expected, &h.type_name),
             other => type_matches(expected, other.type_name()),
         }
     }
 
+    /// The discriminant byte at offset 0 of the `#[repr(u8)]` layout, as compiled code reads it.
+    #[inline]
+    pub fn tag(&self) -> u8 {
+        unsafe { *(self as *const Value as *const u8) }
+    }
+
     pub fn effective_type_name(&self) -> String {
         match self {
-            Value::StructInstance(inst) => inst.struct_name.clone(),
+            Value::StructInstance(inst) => inst.struct_name().to_string(),
             Value::ErrorValue(data) => match &data.tag {
                 Some(tag) => format!("ERROR<{}>", tag),
                 None => "ERROR".to_string(),
             },
             Value::Wrapped(_) => "VALUE".to_string(),
             Value::EnumDef(d) => d.name.clone(),
-            Value::EnumInstance(i) => i.enum_name.clone(),
+            Value::EnumInstance(i) => i.enum_name().to_string(),
             Value::Host(h) => h.type_name.clone(),
             other => other.type_name().to_string(),
         }
@@ -1495,17 +1714,17 @@ impl fmt::Display for Value {
             }
             Value::StructDef(sd) => write!(f, "struct {}", sd.name),
             Value::StructInstance(si) => {
-                let open = format!("{} {{ ", si.struct_name);
+                let open = format!("{} {{ ", si.struct_name());
                 nested(f, Rc::as_ptr(si) as usize, &open, " }", |f| {
                     let fields = si.field_slice();
                     let items: Vec<String> = si
-                        .layout
+                        .layout()
                         .slots
                         .iter()
                         .enumerate()
                         .map(|(i, slot)| format!("{}: {}", slot.0, fields[i]))
                         .collect();
-                    write!(f, "{} {{ {} }}", si.struct_name, items.join(", "))
+                    write!(f, "{} {{ {} }}", si.struct_name(), items.join(", "))
                 })
             }
             Value::Byte(n) => write!(f, "{}", n),
@@ -1543,22 +1762,29 @@ impl fmt::Display for Value {
             Value::Error(msg) => write!(f, "Error: {}", msg),
             Value::EnumDef(d) => write!(f, "enum {}", d.name),
             Value::EnumInstance(i) => {
-                nested(f, Rc::as_ptr(i) as usize, "", "", |f| match &i.payload {
-                    VmEnumPayload::Unit(_) => write!(f, "{}.{}", i.enum_name, i.variant_name),
+                nested(f, Rc::as_ptr(i) as usize, "", "", |f| match i.payload() {
+                    VmEnumPayload::Unit(_) => write!(f, "{}.{}", i.enum_name(), i.variant_name()),
                     VmEnumPayload::Tuple(items) => {
                         let s: Vec<String> = items.iter().map(|v| v.to_string()).collect();
-                        write!(f, "{}.{}({})", i.enum_name, i.variant_name, s.join(", "))
+                        write!(
+                            f,
+                            "{}.{}({})",
+                            i.enum_name(),
+                            i.variant_name(),
+                            s.join(", ")
+                        )
                     }
-                    VmEnumPayload::Struct(fields) => {
-                        let s: Vec<String> = fields
+                    VmEnumPayload::Struct(names, values) => {
+                        let s: Vec<String> = names
                             .iter()
+                            .zip(values)
                             .map(|(k, v)| format!("{}: {}", k, v))
                             .collect();
                         write!(
                             f,
                             "{}.{} {{ {} }}",
-                            i.enum_name,
-                            i.variant_name,
+                            i.enum_name(),
+                            i.variant_name(),
                             s.join(", ")
                         )
                     }
@@ -1587,7 +1813,7 @@ impl fmt::Debug for Value {
                 write!(
                     f,
                     "StructInstance({}, {:?})",
-                    si.struct_name,
+                    si.struct_name(),
                     si.field_slice()
                 )
             }
@@ -1612,7 +1838,9 @@ impl fmt::Debug for Value {
                 write!(
                     f,
                     "EnumInstance({}, {}, {:?})",
-                    i.enum_name, i.variant_name, i.payload
+                    i.enum_name(),
+                    i.variant_name(),
+                    i.payload()
                 )
             }
             Value::Task(_) => write!(f, "Task"),
@@ -1626,7 +1854,7 @@ impl PartialEq for Value {
             (Value::Integer(a), Value::Integer(b)) => a == b,
             (Value::Float(a), Value::Float(b)) => a == b,
             (Value::Char(a), Value::Char(b)) => a == b,
-            (Value::String(a), Value::String(b)) => Rc::ptr_eq(a, b) || a == b,
+            (Value::String(a), Value::String(b)) => OxStr::ptr_eq(a, b) || a == b,
             (Value::Boolean(a), Value::Boolean(b)) => a == b,
             (Value::None, Value::None) => true,
             (Value::Byte(a), Value::Byte(b)) => a == b,
@@ -1652,7 +1880,7 @@ impl PartialEq for Value {
             (Value::ErrorValue(a), Value::ErrorValue(b)) => a.msg == b.msg && a.tag == b.tag,
             (Value::Wrapped(a), Value::Wrapped(b)) => a == b,
             (Value::StructInstance(a), Value::StructInstance(b)) => {
-                a.struct_name == b.struct_name
+                a.struct_name() == b.struct_name()
                     && compare_nested(Rc::as_ptr(a) as usize, Rc::as_ptr(b) as usize, || {
                         a.field_slice() == b.field_slice()
                     })
@@ -1663,31 +1891,27 @@ impl PartialEq for Value {
             (Value::Vector(a), Value::Vector(b)) => a == b,
             (Value::EnumDef(a), Value::EnumDef(b)) => a.name == b.name,
             (Value::EnumInstance(a), Value::EnumInstance(b)) => {
-                a.enum_name == b.enum_name
-                    && a.variant_name == b.variant_name
+                if Rc::ptr_eq(&a.def, &b.def) {
+                    return a.variant_index() == b.variant_index()
+                        && compare_nested(Rc::as_ptr(a) as usize, Rc::as_ptr(b) as usize, || {
+                            a.values() == b.values()
+                        });
+                }
+                a.enum_name() == b.enum_name()
+                    && a.variant_name() == b.variant_name()
                     && compare_nested(Rc::as_ptr(a) as usize, Rc::as_ptr(b) as usize, || {
-                        payload_eq(&a.payload, &b.payload)
+                        match (a.payload(), b.payload()) {
+                            (VmEnumPayload::Unit(x), VmEnumPayload::Unit(y)) => x == y,
+                            (VmEnumPayload::Tuple(x), VmEnumPayload::Tuple(y)) => x == y,
+                            (
+                                VmEnumPayload::Struct(x_names, x_values),
+                                VmEnumPayload::Struct(y_names, y_values),
+                            ) => x_names == y_names && x_values == y_values,
+                            _ => false,
+                        }
                     })
             }
             _ => false,
         }
-    }
-}
-
-fn payload_eq(a: &VmEnumPayload, b: &VmEnumPayload) -> bool {
-    match (a, b) {
-        (VmEnumPayload::Unit(av), VmEnumPayload::Unit(bv)) => match (av, bv) {
-            (Some(x), Some(y)) => x == y,
-            (None, None) => true,
-            _ => false,
-        },
-        (VmEnumPayload::Tuple(x), VmEnumPayload::Tuple(y)) => x == y,
-        (VmEnumPayload::Struct(x), VmEnumPayload::Struct(y)) => {
-            x.len() == y.len()
-                && x.iter()
-                    .zip(y.iter())
-                    .all(|((ak, av), (bk, bv))| ak == bk && av == bv)
-        }
-        _ => false,
     }
 }

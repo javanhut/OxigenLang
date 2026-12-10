@@ -980,6 +980,7 @@ fn collect_int_mirror_param_slots(
                         | OpCode::StringInterp
                         | OpCode::StructLiteral
                         | OpCode::IterLen
+                        | OpCode::IterPrep
                         | OpCode::IterGet
                         | OpCode::IterEntry
                         | OpCode::Closure,
@@ -1467,7 +1468,7 @@ fn transfer(
             let off = read_u16(code, ip + 1) as usize;
             targets.push(ip + 3 + off);
         }
-        OpCode::IterLen | OpCode::IterGet | OpCode::IterEntry => {
+        OpCode::IterLen | OpCode::IterPrep | OpCode::IterGet | OpCode::IterEntry => {
             next.stack.pop();
             if matches!(op, OpCode::IterGet | OpCode::IterEntry) {
                 next.stack.pop();

@@ -241,7 +241,7 @@ pub unsafe extern "C" fn jit_op_index_fast_array_int(vm: *mut VM) -> u32 {
         if let Some(idx) = idx
             && (0..len).contains(&idx)
         {
-            let value = borrowed[idx as usize].clone();
+            let value = borrowed.get(idx as usize).unwrap_or(Value::None);
             drop(borrowed);
             vm.push(value);
             vm.jit.record_array_index_fast_hit();
@@ -278,6 +278,16 @@ pub unsafe extern "C" fn jit_op_iter_len(vm: *mut VM) -> u32 {
             1
         }
     }
+}
+
+/// `each`-loop setup: `[it] -> [it]`, with a non-ASCII string turned into a
+/// tuple of its characters. Mirrors the `IterPrep` interpreter arm.
+pub unsafe extern "C" fn jit_op_iter_prep(vm: *mut VM) -> u32 {
+    let vm = unsafe { &mut *vm };
+    vm.sync_stack_from_view();
+    let iterable = vm.pop();
+    vm.push(crate::vm::iter_prep(iterable));
+    0
 }
 
 /// `lock`: `[value] -> [locked copy]`. Mirrors the `Lock` interpreter arm.
@@ -341,6 +351,95 @@ pub unsafe extern "C" fn jit_op_iter_get(vm: *mut VM) -> u32 {
         }
         Err(err) => {
             vm.jit.stash_error(err);
+            1
+        }
+    }
+}
+
+/// `jit_iter_next` mode bit: the loop is `each k, v` (`IterEntry`).
+pub(crate) const ITER_NEXT_ENTRY: u32 = 1;
+/// `jit_iter_next` mode bit: the index is read from local `index_slot`, not `index`.
+pub(crate) const ITER_NEXT_INDEX_IN_SLOT: u32 = 2;
+
+/// The header of an `each` loop over the local at `iter_slot`, reading the
+/// iterable in place. The position is `index`, or the local at `index_slot`
+/// under [`ITER_NEXT_INDEX_IN_SLOT`].
+///
+/// While the position is in range, pushes the element (the key then the
+/// value under [`ITER_NEXT_ENTRY`]) and returns 0. Once it is not, pushes
+/// `false` and returns 2, the stack the unfused header leaves at the loop
+/// exit. Returns 1 with the error stashed when the value can't be iterated.
+pub unsafe extern "C" fn jit_iter_next(
+    vm: *mut VM,
+    iter_slot: u32,
+    index_slot: u32,
+    index: i64,
+    mode: u32,
+) -> u32 {
+    let vm = unsafe { &mut *vm };
+    vm.jit.bump_helper(HelperCounter::IterNext);
+    vm.sync_stack_from_view();
+    let base = vm.current_slot_offset();
+    let index = if mode & ITER_NEXT_INDEX_IN_SLOT != 0 {
+        match vm.stack_slot(base + index_slot as usize) {
+            Value::Integer(i) => *i,
+            _ => {
+                let e = vm.runtime_error("index must be integer");
+                vm.jit.stash_error(e);
+                return 1;
+            }
+        }
+    } else {
+        index
+    };
+    let iterable = vm.stack_slot(base + iter_slot as usize);
+    let entry = mode & ITER_NEXT_ENTRY != 0;
+    let step = match (iterable, usize::try_from(index)) {
+        (Value::Array(items), Ok(i)) => Ok(items
+            .borrow()
+            .get(i)
+            .map(|v| (entry.then_some(Value::Integer(index)), v))),
+        (Value::Map(items), Ok(i)) => {
+            let mut items = items.borrow_mut();
+            items.compact();
+            Ok(items.get_index(i).map(|(k, v)| {
+                if entry {
+                    (Some(k.clone()), v.clone())
+                } else {
+                    (None, Value::tuple(vec![k.clone(), v.clone()]))
+                }
+            }))
+        }
+        _ => {
+            let position = Value::Integer(index);
+            match vm.iter_len(iterable) {
+                Ok(len) if len > index => {
+                    if entry {
+                        vm.iter_entry(iterable, &position)
+                            .map(|(k, v)| Some((Some(k), v)))
+                    } else {
+                        vm.iter_get(iterable, &position).map(|v| Some((None, v)))
+                    }
+                }
+                Ok(_) => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+    };
+    match step {
+        Ok(Some((key, value))) => {
+            if let Some(key) = key {
+                vm.push(key);
+            }
+            vm.push(value);
+            0
+        }
+        Ok(None) => {
+            vm.push(Value::Boolean(false));
+            2
+        }
+        Err(e) => {
+            vm.jit.stash_error(e);
             1
         }
     }
@@ -470,10 +569,9 @@ pub unsafe extern "C" fn jit_local_add_array_mod_index(
             } else {
                 indexed as usize
             };
-            match borrowed.get(idx) {
-                Some(Value::Integer(value)) => Some(Value::Integer(total.wrapping_add(*value))),
-                Some(_) | None => None,
-            }
+            borrowed
+                .get_int(idx)
+                .map(|value| Value::Integer(total.wrapping_add(value)))
         }
         _ => None,
     };
@@ -530,8 +628,8 @@ pub unsafe extern "C" fn jit_struct_field_add_const(
     if let Some(inst) = self_val.as_struct_instance() {
         let field_name = vm.current_constant(field_idx as u16);
         if let Some(fname) = field_name.as_string()
-            && let Some(&idx) = inst.layout.indices.get(fname.as_ref())
-            && (!inst.layout.slots[idx].2 || vm.hidden_field_access_allowed(inst))
+            && let Some(&idx) = inst.layout().indices.get(fname.as_ref())
+            && (!inst.layout().slots[idx].2 || vm.hidden_field_access_allowed(inst))
             && !inst.locked.get()
         {
             unsafe {
@@ -618,8 +716,8 @@ pub unsafe extern "C" fn jit_struct_field_add_local(
     if let (Some(inst), Some(rhs)) = (self_val.as_struct_instance(), rhs_val.as_integer()) {
         let field_name = vm.current_constant(field_idx as u16);
         if let Some(fname) = field_name.as_string()
-            && let Some(&idx) = inst.layout.indices.get(fname.as_ref())
-            && (!inst.layout.slots[idx].2 || vm.hidden_field_access_allowed(inst))
+            && let Some(&idx) = inst.layout().indices.get(fname.as_ref())
+            && (!inst.layout().slots[idx].2 || vm.hidden_field_access_allowed(inst))
             && !inst.locked.get()
         {
             unsafe {
@@ -757,6 +855,24 @@ macro_rules! binop_fallible {
     };
 }
 
+/// Formats an integer directly into the slot occupied by the guarded builtin.
+pub unsafe extern "C" fn jit_str_int(dst: *mut Value, n: i64) {
+    unsafe { dst.write(Value::String(crate::vm::builtins::int_to_str(n))) };
+}
+
+/// Replaces two guarded string operands with the result in the left slot.
+/// Generated code removes the consumed right slot from the stack afterward.
+pub unsafe extern "C" fn jit_concat_strings(left: *mut Value, right: *mut Value) {
+    unsafe {
+        let (Value::String(a), Value::String(b)) = (&*left, &*right) else {
+            unreachable!("JIT checked the string tags");
+        };
+        let result = a.concat(b);
+        *left = Value::String(result);
+        std::ptr::drop_in_place(right);
+    }
+}
+
 binop_fallible!(jit_op_add, binary_add, Add);
 binop_fallible!(jit_op_sub, binary_sub, Sub);
 binop_fallible!(jit_op_mul, binary_mul, Mul);
@@ -868,51 +984,6 @@ pub unsafe extern "C" fn jit_get_global(vm: *mut VM, name_idx: u32) -> u32 {
     vm.sync_stack_from_view();
     match vm.handle_get_global(name_idx as u16) {
         Ok(()) => 0,
-        Err(e) => {
-            vm.jit.stash_error(e);
-            1
-        }
-    }
-}
-
-/// GetGlobal with a per-call-site inline cache. When the cache's recorded
-/// `globals_version` matches the VM's current version, pushes a clone of the
-/// cached value; otherwise performs the generic lookup and repopulates the
-/// cache.
-///
-/// `cache_ptr` is allocated by `JitInner::alloc_global_cache()`.
-pub unsafe extern "C" fn jit_get_global_ic(
-    vm: *mut VM,
-    cache_ptr: *mut super::engine::GlobalCacheEntry,
-    name_idx: u32,
-) -> u32 {
-    let vm = unsafe { &mut *vm };
-    vm.jit.bump_helper(HelperCounter::GetGlobalIc);
-    vm.sync_stack_from_view();
-    let cache = unsafe { &mut *cache_ptr };
-    if vm.has_active_module_globals() {
-        return match vm.handle_get_global(name_idx as u16) {
-            Ok(()) => 0,
-            Err(e) => {
-                vm.jit.stash_error(e);
-                1
-            }
-        };
-    }
-    if cache.version == unsafe { *cache.version_cell } {
-        vm.push(cache.value.clone());
-        return 0;
-    }
-    match vm.handle_get_global(name_idx as u16) {
-        Ok(()) => {
-            cache.value = vm.peek(0).clone();
-            if let Ok(name) = vm.name_constant(name_idx as u16) {
-                let cell = vm.jit.global_version_cell(name.as_str());
-                cache.version_cell = cell;
-                cache.version = unsafe { *cell };
-            }
-            0
-        }
         Err(e) => {
             vm.jit.stash_error(e);
             1
@@ -1186,10 +1257,10 @@ pub unsafe extern "C" fn jit_op_get_field_ic_miss(
         };
         cache.struct_def_raw = def_raw;
         cache.struct_def = Some(Rc::clone(&inst.def));
-        if let Some(&idx) = inst.layout.indices.get(fname.as_ref()) {
+        if let Some(&idx) = inst.layout().indices.get(fname.as_ref()) {
             cache.field_index = idx as u32;
             cache.kind = super::engine::FieldCacheKind::InstanceField;
-        } else if let Ok(method) = vm.find_struct_method(&inst.struct_name, &fname)
+        } else if let Ok(method) = vm.find_struct_method(inst.struct_name(), &fname)
             && let Some(closure) = method.as_closure().cloned()
         {
             let closure_raw: *const crate::vm::value::ObjClosure = unsafe {
@@ -1239,7 +1310,7 @@ pub unsafe extern "C" fn jit_op_set_field_ic_miss(
         return 0;
     };
     if let Some(inst) = object.as_struct_instance()
-        && let Some(&idx) = inst.layout.indices.get(fname.as_ref())
+        && let Some(&idx) = inst.layout().indices.get(fname.as_ref())
     {
         let def_raw: *const crate::vm::value::ObjStructDef = unsafe {
             *(&inst.def as *const Rc<crate::vm::value::ObjStructDef>
@@ -1302,7 +1373,7 @@ pub unsafe extern "C" fn jit_op_method_call_ic(
         && !cache.struct_def_raw.is_null()
     {
         let closure = Rc::clone(cached_closure);
-        let owning_mg = struct_def.module_globals.get();
+        let owning_mg = struct_def.module_globals.scope();
         let before_depth = vm.frames_len();
         return match vm.call_struct_method_with_closure(closure, ac, owning_mg) {
             Ok(()) => {
@@ -1363,7 +1434,7 @@ pub unsafe extern "C" fn jit_op_method_call_ic(
                 };
                 if closure.function.arity == expected_arity
                     && let Some(inst) = vm.stack_at(instance_idx).as_struct_instance()
-                    && let Some(&layout_idx) = inst.layout.indices.get(info.field_name.as_ref())
+                    && let Some(&layout_idx) = inst.layout().indices.get(info.field_name.as_ref())
                 {
                     cache.inline_kind = info.kind;
                     cache.inline_field_index = layout_idx as u32;
@@ -1372,7 +1443,7 @@ pub unsafe extern "C" fn jit_op_method_call_ic(
             }
             cache.struct_def = Some(Rc::clone(&struct_def));
             cache.closure = Some(Rc::clone(&closure));
-            let owning_mg = struct_def.module_globals.get();
+            let owning_mg = struct_def.module_globals.scope();
             let before_depth = vm.frames_len();
             match vm.call_struct_method_with_closure(closure, ac, owning_mg) {
                 Ok(()) => {
@@ -1528,8 +1599,17 @@ pub unsafe extern "C" fn jit_op_call_miss(
     let cache = unsafe { &mut *cache_ptr };
     let ac = arg_count as usize;
 
-    let before_depth = vm.frames_len();
     let callee_idx = vm.stack_len() - 1 - ac;
+    if let Value::Builtin(func) = *vm.stack_at(callee_idx) {
+        return match vm.call_builtin(func, ac) {
+            Ok(()) => 0,
+            Err(e) => {
+                vm.jit.stash_error(e);
+                1
+            }
+        };
+    }
+    let before_depth = vm.frames_len();
     let callee_candidate = vm.stack_at(callee_idx).as_closure().map(Rc::clone);
 
     let call_result = match vm.call_closure_from_stack(ac) {

@@ -25,6 +25,7 @@ pub(super) struct HelperIds {
     pub build_array: FuncId,
     pub index_fast_array_int: FuncId,
     pub iter_len: FuncId,
+    pub iter_prep: FuncId,
     pub iter_get: FuncId,
     pub iter_entry: FuncId,
     pub index_assign: FuncId,
@@ -34,6 +35,7 @@ pub(super) struct HelperIds {
     pub range_limit: FuncId,
     pub check_return: FuncId,
     pub local_add_array_mod_index: FuncId,
+    pub iter_next: FuncId,
     pub struct_field_add_const: FuncId,
     pub struct_field_add_local: FuncId,
 
@@ -44,6 +46,8 @@ pub(super) struct HelperIds {
     pub check_param_types: FuncId,
     pub loop_stop: FuncId,
 
+    pub str_int: FuncId,
+    pub concat_strings: FuncId,
     pub add: FuncId,
     pub sub: FuncId,
     pub mul: FuncId,
@@ -81,7 +85,6 @@ pub(super) struct HelperIds {
     pub op_call_miss: FuncId,
 
     pub get_global: FuncId,
-    pub get_global_ic: FuncId,
     pub set_global: FuncId,
     pub define_global: FuncId,
     pub define_global_typed: FuncId,
@@ -123,6 +126,7 @@ pub(super) struct HelperRefs {
     pub build_array: FuncRef,
     pub index_fast_array_int: FuncRef,
     pub iter_len: FuncRef,
+    pub iter_prep: FuncRef,
     pub iter_get: FuncRef,
     pub iter_entry: FuncRef,
     pub index_assign: FuncRef,
@@ -132,6 +136,7 @@ pub(super) struct HelperRefs {
     pub range_limit: FuncRef,
     pub check_return: FuncRef,
     pub local_add_array_mod_index: FuncRef,
+    pub iter_next: FuncRef,
     pub struct_field_add_const: FuncRef,
     pub struct_field_add_local: FuncRef,
     pub get_local: FuncRef,
@@ -140,6 +145,8 @@ pub(super) struct HelperRefs {
     pub check_recursion_depth: FuncRef,
     pub check_param_types: FuncRef,
     pub loop_stop: FuncRef,
+    pub str_int: FuncRef,
+    pub concat_strings: FuncRef,
     pub add: FuncRef,
     pub sub: FuncRef,
     pub mul: FuncRef,
@@ -172,7 +179,6 @@ pub(super) struct HelperRefs {
     pub op_call_miss: FuncRef,
     #[allow(dead_code)]
     pub get_global: FuncRef,
-    pub get_global_ic: FuncRef,
     pub set_global: FuncRef,
     pub define_global: FuncRef,
     pub define_global_typed: FuncRef,
@@ -227,6 +233,7 @@ pub(super) fn register_helpers(builder: &mut JITBuilder) {
         runtime::jit_op_index_fast_array_int
     );
     reg!("jit_op_iter_len", runtime::jit_op_iter_len);
+    reg!("jit_op_iter_prep", runtime::jit_op_iter_prep);
     reg!("jit_op_iter_get", runtime::jit_op_iter_get);
     reg!("jit_op_iter_entry", runtime::jit_op_iter_entry);
     reg!("jit_op_index_assign", runtime::jit_op_index_assign);
@@ -239,6 +246,7 @@ pub(super) fn register_helpers(builder: &mut JITBuilder) {
         "jit_local_add_array_mod_index",
         runtime::jit_local_add_array_mod_index
     );
+    reg!("jit_iter_next", runtime::jit_iter_next);
     reg!(
         "jit_struct_field_add_const",
         runtime::jit_struct_field_add_const
@@ -256,6 +264,8 @@ pub(super) fn register_helpers(builder: &mut JITBuilder) {
     );
     reg!("jit_check_param_types", runtime::jit_check_param_types);
     reg!("jit_loop_stop", runtime::jit_loop_stop);
+    reg!("jit_str_int", runtime::jit_str_int);
+    reg!("jit_concat_strings", runtime::jit_concat_strings);
     reg!("jit_op_add", runtime::jit_op_add);
     reg!("jit_op_sub", runtime::jit_op_sub);
     reg!("jit_op_mul", runtime::jit_op_mul);
@@ -317,7 +327,6 @@ pub(super) fn register_helpers(builder: &mut JITBuilder) {
         runtime::jit_replace_top2_with_bool
     );
     reg!("jit_current_slot_offset", runtime::jit_current_slot_offset);
-    reg!("jit_get_global_ic", runtime::jit_get_global_ic);
 }
 
 pub(super) fn declare_helpers(module: &mut JITModule) -> HelperIds {
@@ -329,6 +338,11 @@ pub(super) fn declare_helpers(module: &mut JITModule) -> HelperIds {
     let mut sig_vm_u32 = module.make_signature();
     sig_vm_u32.params.push(AbiParam::new(ptr_ty));
     sig_vm_u32.params.push(AbiParam::new(types::I32));
+
+    let mut sig_slot_slot = module.make_signature();
+    sig_slot_slot
+        .params
+        .extend([AbiParam::new(ptr_ty), AbiParam::new(ptr_ty)]);
 
     let mut sig_vm_i64 = module.make_signature();
     sig_vm_i64.params.push(AbiParam::new(ptr_ty));
@@ -417,6 +431,18 @@ pub(super) fn declare_helpers(module: &mut JITModule) -> HelperIds {
         .returns
         .push(AbiParam::new(types::I32));
 
+    let mut sig_vm_2u32_i64_u32_to_u32 = module.make_signature();
+    sig_vm_2u32_i64_u32_to_u32.params.extend([
+        AbiParam::new(ptr_ty),
+        AbiParam::new(types::I32),
+        AbiParam::new(types::I32),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I32),
+    ]);
+    sig_vm_2u32_i64_u32_to_u32
+        .returns
+        .push(AbiParam::new(types::I32));
+
     let mut sig_vm_3u32_i64_u32_to_u32 = module.make_signature();
     sig_vm_3u32_i64_u32_to_u32
         .params
@@ -486,6 +512,7 @@ pub(super) fn declare_helpers(module: &mut JITModule) -> HelperIds {
         build_array: decl(module, "jit_build_array", &sig_vm_u32),
         index_fast_array_int: decl(module, "jit_op_index_fast_array_int", &sig_vm_to_u32),
         iter_len: decl(module, "jit_op_iter_len", &sig_vm_to_u32),
+        iter_prep: decl(module, "jit_op_iter_prep", &sig_vm_to_u32),
         iter_get: decl(module, "jit_op_iter_get", &sig_vm_to_u32),
         iter_entry: decl(module, "jit_op_iter_entry", &sig_vm_to_u32),
         index_assign: decl(module, "jit_op_index_assign", &sig_vm_to_u32),
@@ -499,6 +526,7 @@ pub(super) fn declare_helpers(module: &mut JITModule) -> HelperIds {
             "jit_local_add_array_mod_index",
             &sig_vm_3u32_i64_u32_to_u32,
         ),
+        iter_next: decl(module, "jit_iter_next", &sig_vm_2u32_i64_u32_to_u32),
         struct_field_add_const: decl(
             module,
             "jit_struct_field_add_const",
@@ -515,6 +543,8 @@ pub(super) fn declare_helpers(module: &mut JITModule) -> HelperIds {
         check_recursion_depth: decl(module, "jit_check_recursion_depth", &sig_vm_to_u32),
         check_param_types: decl(module, "jit_check_param_types", &sig_vm_to_u32),
         loop_stop: decl(module, "jit_loop_stop", &sig_vm_to_u32),
+        str_int: decl(module, "jit_str_int", &sig_vm_i64),
+        concat_strings: decl(module, "jit_concat_strings", &sig_slot_slot),
         add: decl(module, "jit_op_add", &sig_vm_to_u32),
         sub: decl(module, "jit_op_sub", &sig_vm_to_u32),
         mul: decl(module, "jit_op_mul", &sig_vm_to_u32),
@@ -543,7 +573,6 @@ pub(super) fn declare_helpers(module: &mut JITModule) -> HelperIds {
         op_call_hit: decl(module, "jit_op_call_hit", &sig_vm_ptr_to_u32),
         op_call_miss: decl(module, "jit_op_call_miss", &sig_vm_u32_ptr_to_u32),
         get_global: decl(module, "jit_get_global", sig_vm_u32_fallible),
-        get_global_ic: decl(module, "jit_get_global_ic", &sig_vm_ptr_u32_to_u32),
         set_global: decl(module, "jit_set_global", sig_vm_u32_fallible),
         define_global: decl(module, "jit_define_global", sig_vm_u32_fallible),
         define_global_typed: decl(module, "jit_define_global_typed", &sig_vm_3u32_to_u32),
@@ -584,6 +613,7 @@ pub(super) fn declare_helper_refs(
         build_array: r(ids.build_array),
         index_fast_array_int: r(ids.index_fast_array_int),
         iter_len: r(ids.iter_len),
+        iter_prep: r(ids.iter_prep),
         iter_get: r(ids.iter_get),
         iter_entry: r(ids.iter_entry),
         index_assign: r(ids.index_assign),
@@ -593,6 +623,7 @@ pub(super) fn declare_helper_refs(
         range_limit: r(ids.range_limit),
         check_return: r(ids.check_return),
         local_add_array_mod_index: r(ids.local_add_array_mod_index),
+        iter_next: r(ids.iter_next),
         struct_field_add_const: r(ids.struct_field_add_const),
         struct_field_add_local: r(ids.struct_field_add_local),
         get_local: r(ids.get_local),
@@ -601,6 +632,8 @@ pub(super) fn declare_helper_refs(
         check_recursion_depth: r(ids.check_recursion_depth),
         check_param_types: r(ids.check_param_types),
         loop_stop: r(ids.loop_stop),
+        str_int: r(ids.str_int),
+        concat_strings: r(ids.concat_strings),
         add: r(ids.add),
         sub: r(ids.sub),
         mul: r(ids.mul),
@@ -629,7 +662,6 @@ pub(super) fn declare_helper_refs(
         op_call_hit: r(ids.op_call_hit),
         op_call_miss: r(ids.op_call_miss),
         get_global: r(ids.get_global),
-        get_global_ic: r(ids.get_global_ic),
         set_global: r(ids.set_global),
         define_global: r(ids.define_global),
         define_global_typed: r(ids.define_global_typed),

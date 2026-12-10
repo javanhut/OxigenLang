@@ -1,0 +1,18 @@
+fun run(n <int>) <int> {
+    items <map>
+    i := 0
+    repeat when i < 2048 {
+        items[str(i)] = i
+        i = i + 1
+    }
+    total := 0
+    round := 0
+    repeat when round < n {
+        round = round + 1
+        each key, value in items {
+            total = total + len(key) + value
+        }
+    }
+    total
+}
+println(run(500))

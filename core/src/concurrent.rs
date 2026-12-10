@@ -25,8 +25,9 @@ use crate::vm::VM;
 use crate::vm::collections::{OxMap, OxSet};
 use crate::vm::limits::InterruptHandle;
 use crate::vm::value::{
-    ErrorValueData, FieldLayout, Function, ObjClosure, ObjEnumInstance, ObjStructDef,
-    ObjStructInstance, Upvalue, Value, ValueRepr, VmEnumPayload,
+    ErrorValueData, FieldLayout, Function, ObjClosure, ObjEnumDef, ObjEnumInstance, ObjStructDef,
+    ObjStructInstance, Upvalue, Value, ValueRepr, VmEnumPayload, VmEnumVariantDef,
+    VmEnumVariantKind, rc_str,
 };
 use std::cell::RefCell as StdRefCell;
 use std::rc::Rc;
@@ -88,8 +89,13 @@ fn detach_unlocked(v: &Value, vm: Option<&VM>) -> Result<Sendable, String> {
         ValueRepr::Float(f) => Ok(Sendable::Float(f)),
         ValueRepr::Boolean(b) => Ok(Sendable::Bool(b)),
         ValueRepr::Uint(u) => Ok(Sendable::Uint(u)),
-        ValueRepr::String(s) => Ok(Sendable::Str(s.as_ref().clone())),
-        ValueRepr::Array(a) => Ok(Sendable::Arr(each(&mut a.borrow().iter())?)),
+        ValueRepr::String(s) => Ok(Sendable::Str(s.to_string())),
+        ValueRepr::Array(a) => Ok(Sendable::Arr(
+            a.borrow()
+                .iter()
+                .map(|x| detach(&x, vm))
+                .collect::<Result<_, _>>()?,
+        )),
         ValueRepr::Tuple(t) => Ok(Sendable::Tuple(each(&mut t.iter())?)),
         ValueRepr::Map(m) => Ok(Sendable::Map(
             m.borrow()
@@ -99,7 +105,7 @@ fn detach_unlocked(v: &Value, vm: Option<&VM>) -> Result<Sendable, String> {
         )),
         ValueRepr::Set(s) => Ok(Sendable::Set(each(&mut s.borrow().iter())?)),
         ValueRepr::StructInstance(s) => Ok(Sendable::Struct {
-            name: s.struct_name.clone(),
+            name: s.struct_name().to_string(),
             module: s
                 .def
                 .module_globals
@@ -108,9 +114,9 @@ fn detach_unlocked(v: &Value, vm: Option<&VM>) -> Result<Sendable, String> {
             fields: each(&mut s.field_slice().iter())?,
         }),
         ValueRepr::EnumInstance(e) => Ok(Sendable::Enum {
-            ename: e.enum_name.clone(),
-            variant: e.variant_name.clone(),
-            payload: detach_payload(&e.payload, vm)?,
+            ename: e.enum_name().to_string(),
+            variant: e.variant_name().to_string(),
+            payload: detach_payload(e.payload(), vm)?,
         }),
         _ => Err(format!(
             "cannot send value of type {} across threads",
@@ -119,7 +125,7 @@ fn detach_unlocked(v: &Value, vm: Option<&VM>) -> Result<Sendable, String> {
     }
 }
 
-fn detach_payload(p: &VmEnumPayload, vm: Option<&VM>) -> Result<SendPayload, String> {
+fn detach_payload(p: VmEnumPayload<'_>, vm: Option<&VM>) -> Result<SendPayload, String> {
     Ok(match p {
         VmEnumPayload::Unit(v) => SendPayload::Unit(match v {
             Some(v) => Some(Box::new(detach(v, vm)?)),
@@ -128,8 +134,10 @@ fn detach_payload(p: &VmEnumPayload, vm: Option<&VM>) -> Result<SendPayload, Str
         VmEnumPayload::Tuple(t) => {
             SendPayload::Tuple(t.iter().map(|x| detach(x, vm)).collect::<Result<_, _>>()?)
         }
-        VmEnumPayload::Struct(f) => SendPayload::Fields(
-            f.iter()
+        VmEnumPayload::Struct(names, values) => SendPayload::Fields(
+            names
+                .iter()
+                .zip(values)
                 .map(|(n, v)| Ok((n.clone(), detach(v, vm)?)))
                 .collect::<Result<_, String>>()?,
         ),
@@ -149,7 +157,7 @@ fn attach(s: Sendable, vm: &VM) -> Result<Value, String> {
         Sendable::Uint(u) => Value::Uint(u),
         Sendable::Float(f) => Value::Float(f),
         Sendable::Bool(b) => Value::Boolean(b),
-        Sendable::Str(s) => Value::String(Rc::new(s)),
+        Sendable::Str(s) => Value::String(rc_str(s)),
         Sendable::Arr(items) => Value::Array(Rc::new(StdRefCell::new(all(items)?.into()))),
         Sendable::Tuple(items) => Value::Tuple(Rc::new(all(items)?.into())),
         Sendable::Map(pairs) => {
@@ -175,7 +183,7 @@ fn attach(s: Sendable, vm: &VM) -> Result<Value, String> {
                 )
             })?;
             let layout = field_layout(vm, &def)?;
-            Value::StructInstance(Rc::new(ObjStructInstance::new(name, vals, layout, def)))
+            Value::StructInstance(Rc::new(ObjStructInstance::new(vals, layout, def)))
         }
         Sendable::Locked(inner) => {
             let v = attach(*inner, vm)?;
@@ -186,31 +194,73 @@ fn attach(s: Sendable, vm: &VM) -> Result<Value, String> {
             ename,
             variant,
             payload,
-        } => Value::EnumInstance(Rc::new(ObjEnumInstance {
-            enum_name: ename,
-            variant_name: variant,
-            payload: attach_payload(payload, vm)?,
-        })),
+        } => attach_enum(ename, variant, payload, vm)?,
     })
 }
 
-fn attach_payload(p: SendPayload, vm: &VM) -> Result<VmEnumPayload, String> {
-    Ok(match p {
-        SendPayload::Unit(v) => VmEnumPayload::Unit(match v {
-            Some(b) => Some(attach(*b, vm)?),
-            None => None,
-        }),
-        SendPayload::Tuple(t) => VmEnumPayload::Tuple(
-            t.into_iter()
+/// Rebuild an enum value on the receiving thread. It takes that thread's def
+/// when one by the same name has a variant of the same shape; otherwise a def
+/// holding just this variant stands in, so the value still prints and
+/// compares by its names.
+fn attach_enum(
+    ename: String,
+    variant: String,
+    payload: SendPayload,
+    vm: &VM,
+) -> Result<Value, String> {
+    let (values, kind) = match payload {
+        SendPayload::Unit(v) => {
+            let disc = v.map(|b| attach(*b, vm)).transpose()?;
+            (Vec::new(), VmEnumVariantKind::Unit(disc))
+        }
+        SendPayload::Tuple(t) => {
+            let values = t
+                .into_iter()
                 .map(|x| attach(x, vm))
-                .collect::<Result<_, _>>()?,
-        ),
-        SendPayload::Fields(f) => VmEnumPayload::Struct(
-            f.into_iter()
-                .map(|(n, v)| Ok((n, attach(v, vm)?)))
-                .collect::<Result<_, String>>()?,
-        ),
-    })
+                .collect::<Result<Vec<_>, _>>()?;
+            let names = (0..values.len()).map(|i| i.to_string()).collect();
+            (values, VmEnumVariantKind::Tuple(names))
+        }
+        SendPayload::Fields(f) => {
+            let mut names = Vec::with_capacity(f.len());
+            let mut values = Vec::with_capacity(f.len());
+            for (n, v) in f {
+                names.push(n);
+                values.push(attach(v, vm)?);
+            }
+            (values, VmEnumVariantKind::Struct(names))
+        }
+    };
+    let same_shape = |k: &VmEnumVariantKind| match (k, &kind) {
+        (VmEnumVariantKind::Unit(a), VmEnumVariantKind::Unit(b)) => a == b,
+        (VmEnumVariantKind::Tuple(a), VmEnumVariantKind::Tuple(b)) => a.len() == b.len(),
+        (VmEnumVariantKind::Struct(a), VmEnumVariantKind::Struct(b)) => a == b,
+        _ => false,
+    };
+    let local = vm.get_enum_def(&ename).and_then(|def| {
+        let vi = def
+            .variants
+            .iter()
+            .position(|v| v.name == variant && same_shape(&v.kind))?;
+        Some((def, vi))
+    });
+    let (def, vi) = match local {
+        Some(found) => found,
+        None => {
+            let def = ObjEnumDef {
+                name: ename,
+                variants: vec![VmEnumVariantDef {
+                    name: variant,
+                    kind,
+                    field_types: Vec::new(),
+                }],
+            };
+            (Rc::new(def), 0)
+        }
+    };
+    Ok(Value::EnumInstance(Rc::new(ObjEnumInstance::new(
+        def, vi, values,
+    ))))
 }
 
 /// The definition of struct `name` from `module` (or the program itself)
@@ -572,8 +622,8 @@ pub struct TaskHandle {
 /// Used for timeouts, cancellation, and failed tasks.
 fn task_error(msg: impl Into<String>, tag: &str) -> Value {
     Value::ErrorValue(Rc::new(ErrorValueData {
-        msg: Rc::new(msg.into()),
-        tag: Some(Rc::new(tag.to_string())),
+        msg: rc_str(Into::<String>::into(msg)),
+        tag: Some(rc_str(tag)),
     }))
 }
 
@@ -651,7 +701,7 @@ pub fn builtin_cancel(args: &[Value]) -> Value {
             other.type_name()
         ))),
         None => Value::Error(crate::vm::value::rc_str(
-            "cancel() takes exactly 1 argument".to_string(),
+            "cancel() takes exactly 1 argument",
         )),
     }
 }
@@ -830,9 +880,9 @@ fn rebuild_callee(vm: &mut VM, callee: Callee) -> Result<Value, String> {
         && let Some(path) = &unit.file
     {
         let globals = vm
-            .module_globals_at(path)
+            .module_scope_at(path)
             .map_err(|e| format!("worker init error: {}", e))?;
-        closure.module_globals.set(Some(globals));
+        closure.module_globals.set_scope(Some(globals));
     }
     Ok(Value::Closure(Rc::new(closure)))
 }
@@ -1023,7 +1073,7 @@ fn reachable(vm: &VM, root: &Rc<Function>) -> HashSet<String> {
         for c in f.chunk.constants.iter() {
             match c {
                 Value::Closure(inner) => todo.push(Rc::clone(&inner.function)),
-                Value::String(s) if names.insert(s.as_ref().clone()) => {
+                Value::String(s) if names.insert(s.to_string()) => {
                     if let Some(Value::Closure(g)) = vm.get_global(s) {
                         todo.push(Rc::clone(&g.function));
                     }
@@ -1048,31 +1098,27 @@ fn globals_named(vm: &VM, names: &HashSet<String>) -> Vec<(String, Sendable)> {
 
 fn spawn_inner(args: &[Value], vm: Option<&VM>) -> Value {
     if args.is_empty() {
-        return Value::Error(Rc::new("spawn() requires a function argument".to_string()));
+        return Value::Error(rc_str("spawn() requires a function argument"));
     }
     let closure = match args[0].repr() {
         ValueRepr::Closure(c) => Rc::clone(c),
         _ => {
-            return Value::Error(Rc::new(
-                "spawn() first argument must be a function".to_string(),
-            ));
+            return Value::Error(rc_str("spawn() first argument must be a function"));
         }
     };
     let unit = match unit_for(&closure, vm) {
         Ok(unit) => unit,
-        Err(e) => return Value::Error(Rc::new(e)),
+        Err(e) => return Value::Error(rc_str(e)),
     };
     let mut ups = Vec::with_capacity(closure.upvalues.len());
     for uv in &closure.upvalues {
         match &*uv.borrow() {
             Upvalue::Closed(v) => match detach(v, vm) {
                 Ok(s) => ups.push(s),
-                Err(e) => return Value::Error(Rc::new(format!("spawn(): capture {}", e))),
+                Err(e) => return Value::Error(rc_str(format!("spawn(): capture {}", e))),
             },
             Upvalue::Open(_) => {
-                return Value::Error(Rc::new(
-                    "spawn(): internal error — open upvalue".to_string(),
-                ));
+                return Value::Error(rc_str("spawn(): internal error — open upvalue"));
             }
         }
     }
@@ -1095,7 +1141,7 @@ fn spawn_inner(args: &[Value], vm: Option<&VM>) -> Value {
     for a in &args[1..] {
         match detach(a, vm) {
             Ok(s) => sendable_args.push(s),
-            Err(e) => return Value::Error(Rc::new(format!("spawn(): {}", e))),
+            Err(e) => return Value::Error(rc_str(format!("spawn(): {}", e))),
         }
     }
     let capabilities = vm.and_then(|vm| vm.capabilities()).map(<[_]>::to_vec);
@@ -1145,14 +1191,13 @@ fn spawn_inner(args: &[Value], vm: Option<&VM>) -> Value {
         }
         if WORKERS.load(Ordering::SeqCst) == 0 {
             OUTSTANDING.fetch_sub(1, Ordering::SeqCst);
-            return Value::Error(Rc::new(
-                "spawn(): could not create worker threads (out of memory or thread limit reached)"
-                    .to_string(),
+            return Value::Error(rc_str(
+                "spawn(): could not create worker threads (out of memory or thread limit reached)",
             ));
         }
         if pool.tx.send(task).is_err() {
             OUTSTANDING.fetch_sub(1, Ordering::SeqCst);
-            return Value::Error(Rc::new("spawn(): worker pool unavailable".to_string()));
+            return Value::Error(rc_str("spawn(): worker pool unavailable"));
         }
     }
 
@@ -1167,7 +1212,7 @@ fn spawn_inner(args: &[Value], vm: Option<&VM>) -> Value {
 /// `join(handle, ms)` -> result, or an error if it doesn't finish within `ms`.
 /// Stub: `join` is routed through `join_with_vm`.
 pub fn builtin_join(_args: &[Value]) -> Value {
-    Value::Error(Rc::new("join(): internal dispatch error".to_string()))
+    Value::Error(rc_str("join(): internal dispatch error"))
 }
 
 /// `join(handle[, ms])` — blocks for a spawned call's result, with VM access so
@@ -1196,7 +1241,7 @@ pub fn join_with_vm(vm: &VM, args: &[Value]) -> Value {
                 .collect();
             Value::Array(Rc::new(RefCell::new(joined.into())))
         }
-        _ => Value::Error(Rc::new("join() requires a task handle".to_string())),
+        _ => Value::Error(rc_str("join() requires a task handle")),
     }
 }
 
@@ -1224,7 +1269,7 @@ fn channels() -> std::sync::MutexGuard<'static, HashMap<u64, Arc<Chan>>> {
 fn channel_of(v: Option<&Value>, what: &str) -> Result<Arc<Chan>, Value> {
     let id = v.and_then(|v| v.as_integer());
     id.and_then(|id| channels().get(&(id as u64)).cloned())
-        .ok_or_else(|| Value::Error(Rc::new(format!("channel.{what}: not a channel"))))
+        .ok_or_else(|| Value::Error(rc_str(format!("channel.{what}: not a channel"))))
 }
 
 pub(crate) fn new_channel() -> u64 {
@@ -1255,11 +1300,11 @@ fn builtin_channel_new(_args: &[Value]) -> Value {
 }
 
 pub fn builtin_channel_send(_args: &[Value]) -> Value {
-    Value::Error(Rc::new("channel.send: internal dispatch error".to_string()))
+    Value::Error(rc_str("channel.send: internal dispatch error"))
 }
 
 pub fn builtin_channel_recv(_args: &[Value]) -> Value {
-    Value::Error(Rc::new("channel.recv: internal dispatch error".to_string()))
+    Value::Error(rc_str("channel.recv: internal dispatch error"))
 }
 
 /// `__channel_send(ch, value)`
@@ -1270,12 +1315,12 @@ fn channel_send(vm: &VM, args: &[Value]) -> Value {
     };
     let msg = match args.get(1).map(|v| detach(v, Some(vm))) {
         Some(Ok(m)) => m,
-        Some(Err(e)) => return Value::Error(Rc::new(format!("channel.send: {e}"))),
-        None => return Value::Error(Rc::new("channel.send takes (channel, value)".to_string())),
+        Some(Err(e)) => return Value::Error(rc_str(format!("channel.send: {e}"))),
+        None => return Value::Error(rc_str("channel.send takes (channel, value)")),
     };
     let mut st = ch.state.lock().unwrap_or_else(|e| e.into_inner());
     if st.closed {
-        return Value::Error(Rc::new("channel.send: the channel is closed".to_string()));
+        return Value::Error(rc_str("channel.send: the channel is closed"));
     }
     st.items.push_back(msg);
     ch.ready.notify_one();
@@ -1299,7 +1344,7 @@ fn channel_recv(vm: &VM, args: &[Value]) -> Value {
         if let Some(msg) = st.items.pop_front() {
             drop(st);
             return attach(msg, vm)
-                .unwrap_or_else(|e| Value::Error(Rc::new(format!("channel.recv: {e}"))));
+                .unwrap_or_else(|e| Value::Error(rc_str(format!("channel.recv: {e}"))));
         }
         if st.closed {
             return Value::None;

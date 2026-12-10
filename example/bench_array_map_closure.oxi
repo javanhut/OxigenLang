@@ -1,0 +1,20 @@
+introduce array
+
+fun run(n <int>, scale <int>) <int> {
+    items <array>
+    i := 0
+    repeat when i < 1024 {
+        push(items, i)
+        i = i + 1
+    }
+    fun transform(x <int>) <int> { x * scale + 1 }
+    total := 0
+    round := 0
+    repeat when round < n {
+        round = round + 1
+        result := array.map(items, transform)
+        total = total + len(result) + result[500]
+    }
+    total
+}
+println(run(1000, 3))

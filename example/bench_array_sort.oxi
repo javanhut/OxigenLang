@@ -1,0 +1,19 @@
+introduce array
+
+fun run(n <int>) <int> {
+    items <array>
+    i := 0
+    repeat when i < 4096 {
+        push(items, (i * 7919) % 4099)
+        i = i + 1
+    }
+    total := 0
+    round := 0
+    repeat when round < n {
+        round = round + 1
+        sorted := array.sort(items)
+        total = total + sorted[1] + sorted[2048] + sorted[4095]
+    }
+    total
+}
+println(run(1000))

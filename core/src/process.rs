@@ -34,7 +34,7 @@ fn procs() -> MutexGuard<'static, HashMap<u64, Arc<Proc>>> {
     lock(PROCS.get_or_init(Default::default))
 }
 
-fn err(msg: impl Into<String>) -> Value {
+fn err(msg: impl AsRef<str>) -> Value {
     Value::Error(rc_str(msg))
 }
 
@@ -249,7 +249,7 @@ fn builtin_process_kill(args: &[Value]) -> Value {
 fn builtin_signals(args: &[Value]) -> Value {
     let names: Vec<String> = match args.first().map(|v| v.repr()) {
         Some(ValueRepr::Array(a)) => {
-            let names: Option<Vec<String>> = a.borrow().iter().map(|v| str_of(Some(v))).collect();
+            let names: Option<Vec<String>> = a.borrow().iter().map(|v| str_of(Some(&v))).collect();
             match names {
                 Some(n) if !n.is_empty() => n,
                 _ => {

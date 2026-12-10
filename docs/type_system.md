@@ -1,6 +1,6 @@
 # OxigenLang Type System
 
-OxigenLang is dynamically typed by default, but offers optional type annotations that lock a variable's type for its lifetime in scope. This gives you explicit control over type safety and mutability.
+OxigenLang is hybrid typed. Untyped code works like Python: a variable takes the type of its value and can change it. Add a type annotation and the variable follows static-style rules: its type is locked for its lifetime in scope, values are converted or checked against it, and the type changes only through explicit redeclaration. This gives you explicit control over type safety and mutability.
 
 ## Supported Types
 

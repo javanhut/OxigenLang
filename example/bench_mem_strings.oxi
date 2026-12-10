@@ -1,0 +1,14 @@
+fun build(n <int>) <int> {
+    words <array>
+    i <int> := 0
+    repeat when i < n {
+        push(words, str(i))
+        i = i + 1
+    }
+    total <int> := 0
+    each w in words {
+        total = total + len(w)
+    }
+    total
+}
+println(build(1000000))

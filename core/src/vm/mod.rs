@@ -1,15 +1,18 @@
+pub mod array;
 pub mod builtins;
 pub mod capabilities;
 pub mod collections;
 pub mod ffi;
+pub(crate) mod globals;
 pub mod intern;
 pub mod limits;
-pub mod nanvalue;
+pub mod oxstr;
 pub mod value;
 pub mod vector;
 
 use crate::compiler::opcode::OpCode;
 use crate::jit::JitEngine;
+use crate::vm::globals::{Binding, GlobalError, GlobalTable};
 use crate::vm::value::*;
 pub use capabilities::Capability;
 use std::cell::RefCell;
@@ -194,6 +197,15 @@ pub(crate) fn find_stdlib_path() -> PathBuf {
     PathBuf::from("stdlib")
 }
 
+/// Which kind of write to a global was refused, for the error message.
+#[derive(Clone, Copy)]
+enum GlobalWrite {
+    /// `x = v`.
+    Assign,
+    /// `x := v` or a typed declaration.
+    Declare,
+}
+
 /// A call frame: one per active function invocation.
 #[derive(Debug)]
 struct CallFrame {
@@ -202,7 +214,7 @@ struct CallFrame {
     slot_offset: usize,
     /// When executing a module function, holds the module's globals
     /// so `GetGlobal` can resolve module-scoped variables (e.g. `io` in `toml`).
-    module_globals: Option<Rc<HashMap<String, Value>>>,
+    module_globals: Option<Rc<ModuleScope>>,
 }
 
 impl CallFrame {
@@ -213,10 +225,11 @@ impl CallFrame {
     }
 
     fn read_u16(&mut self) -> u16 {
-        let hi = self.closure.function.chunk.code[self.ip] as u16;
-        let lo = self.closure.function.chunk.code[self.ip + 1] as u16;
+        let bytes = self.closure.function.chunk.code[self.ip..]
+            .first_chunk::<2>()
+            .expect("truncated bytecode operand");
         self.ip += 2;
-        (hi << 8) | lo
+        u16::from_be_bytes(*bytes)
     }
 
     fn read_constant(&self, idx: u16) -> &Value {
@@ -227,7 +240,7 @@ impl CallFrame {
 /// Recover an owned `Rc` from a `JitFrame`'s module-globals raw pointer.
 /// Sound only for pointers produced by `Rc::as_ptr` on an `Rc` that is still
 /// alive at the call site.
-unsafe fn mg_rc(ptr: *const HashMap<String, Value>) -> Option<Rc<HashMap<String, Value>>> {
+unsafe fn mg_rc(ptr: *const ModuleScope) -> Option<Rc<ModuleScope>> {
     if ptr.is_null() {
         return None;
     }
@@ -249,7 +262,7 @@ pub(crate) struct CallFrameHandle {
 pub(crate) struct JitFrame {
     pub(crate) closure_raw: *const ObjClosure,
     pub(crate) slot_offset: usize,
-    pub(crate) module_globals: *const HashMap<String, Value>,
+    pub(crate) module_globals: *const ModuleScope,
     pub(crate) line: u32,
     pub(crate) column: u32,
 }
@@ -338,7 +351,7 @@ pub struct VM {
     #[allow(dead_code)]
     jit_frames: Vec<JitFrame>,
     frames: Vec<CallFrame>,
-    globals: HashMap<String, Value>,
+    globals: GlobalTable,
     open_upvalues: Vec<Rc<RefCell<Upvalue>>>,
 
     pub current_file: Option<PathBuf>,
@@ -352,11 +365,6 @@ pub struct VM {
     source: String,
 
     script_args: Vec<String>,
-
-    global_mutability: HashMap<String, bool>,
-    global_type_constraints: HashMap<String, Option<String>>,
-    /// Globals declared with `lock`: never reassigned or re-declared.
-    locked_globals: std::collections::HashSet<String>,
 
     /// Active error handlers (innermost last). `PushHandler`/`PopHandler` manage
     /// this; on a runtime error the interpreter loop unwinds to the top handler
@@ -428,8 +436,12 @@ impl VM {
     }
 
     pub fn new_with_mode(mode: ExecutionMode) -> Self {
-        let mut globals = HashMap::new();
-        builtins::register_builtins(&mut globals);
+        let mut builtin_map = HashMap::new();
+        builtins::register_builtins(&mut builtin_map);
+        let mut globals = GlobalTable::new();
+        for (name, value) in builtin_map {
+            globals.put(&name, value);
+        }
 
         let mut stack: Vec<Value> = Vec::with_capacity(STACK_MAX);
         let mut jit_frames: Vec<JitFrame> = Vec::with_capacity(FRAMES_MAX);
@@ -459,9 +471,6 @@ impl VM {
             is_main_context: true,
             source: String::new(),
             script_args: Vec::new(),
-            global_mutability: HashMap::new(),
-            global_type_constraints: HashMap::new(),
-            locked_globals: std::collections::HashSet::new(),
             error_handlers: Vec::new(),
             jit: JitEngine::new(),
             execution_mode: mode,
@@ -494,6 +503,12 @@ impl VM {
     #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     pub const fn stack_view_offset() -> usize {
         std::mem::offset_of!(VM, stack_view)
+    }
+
+    /// Byte offset of the tag of the VM's global table, which compiled code
+    /// compares against [`globals::GlobalSite`] tags.
+    pub const fn globals_tag_offset() -> usize {
+        std::mem::offset_of!(VM, globals) + GlobalTable::OFFSET_TAG
     }
 
     /// Byte offset of `limits_armed`, the pointer JIT-compiled loops check.
@@ -543,18 +558,22 @@ impl VM {
             .iter()
             .map(|a| Value::String(rc_str(a.as_str())))
             .collect();
-        self.globals.insert(
-            "__args".to_string(),
+        self.globals.put(
+            "__args",
             Value::Array(Rc::new(RefCell::new(args_val.into()))),
         );
     }
 
     fn maybe_compile_current_loop_hot_function(&mut self, frame_idx: usize) {
-        let closure = Rc::clone(&self.frames[frame_idx].closure);
+        let threshold = self.jit.loop_threshold();
+        let closure = &self.frames[frame_idx].closure;
+        if threshold == u32::MAX || closure.jit_state.get() != 0 {
+            return;
+        }
         let loop_count = closure.loop_count.get().saturating_add(1);
         closure.loop_count.set(loop_count);
 
-        if closure.jit_state.get() != 0 || loop_count < self.jit.loop_threshold() {
+        if loop_count < threshold {
             return;
         }
 
@@ -678,8 +697,7 @@ impl VM {
 
     /// A global the host sets from outside any script.
     fn set_host_global(&mut self, name: &str, value: Value) {
-        self.jit.bump_global_version(name);
-        self.globals.insert(name.to_string(), value);
+        self.globals.put(name, value);
     }
 
     /// Drop the module at `path`, and every cached module that imported it,
@@ -766,13 +784,13 @@ impl VM {
     }
 
     /// Iterate all globals.
-    pub fn globals_iter(&self) -> impl Iterator<Item = (&String, &Value)> {
+    pub fn globals_iter(&self) -> impl Iterator<Item = (&str, &Value)> {
         self.globals.iter()
     }
 
     /// Install a global.
     pub fn define_global(&mut self, name: String, val: Value) {
-        self.globals.insert(name, val);
+        self.globals.put(&name, val);
     }
 
     /// Where the module whose globals are `globals` was loaded from, if this
@@ -806,14 +824,19 @@ impl VM {
         let saved = self.globals.get(&bound).cloned();
         self.import_module(&path_str, &[])?;
         match saved {
-            Some(v) => {
-                self.globals.insert(bound, v);
-            }
-            None => {
-                self.globals.remove(&bound);
-            }
+            Some(v) => self.globals.put(&bound, v),
+            None => self.globals.undefine(&bound),
         }
         self.loaded_module_globals(path)
+            .ok_or_else(|| self.runtime_error(&format!("module not loaded: {}", path.display())))
+    }
+
+    pub(crate) fn module_scope_at(&mut self, path: &Path) -> Result<Rc<ModuleScope>, VMError> {
+        self.module_globals_at(path)?;
+        let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        self.module_cache
+            .get(&key)
+            .map(|module| Rc::clone(&module.scope))
             .ok_or_else(|| self.runtime_error(&format!("module not loaded: {}", path.display())))
     }
 
@@ -871,20 +894,40 @@ impl VM {
 
     /// Read the name string at constant index `name_idx`. Returns an error if the
     /// constant is not a string.
-    pub(crate) fn name_constant(&self, name_idx: u16) -> Result<Rc<String>, VMError> {
+    pub(crate) fn name_constant(&self, name_idx: u16) -> Result<OxStr, VMError> {
         match self.current_constant(name_idx).repr() {
-            ValueRepr::String(s) => Ok(Rc::clone(s)),
+            ValueRepr::String(s) => Ok(s.clone()),
             _ => Err(self.runtime_error("invalid global name")),
         }
     }
 
     pub(crate) fn handle_get_global(&mut self, name_idx: u16) -> Result<(), VMError> {
-        let name = self.name_constant(name_idx)?;
-        let found = self
+        let site = self.active_closure().function.chunk.global_site(name_idx);
+        let table = self
             .active_module_globals()
-            .and_then(|mg| mg.get(name.as_ref()))
-            .cloned()
-            .or_else(|| self.globals.get(name.as_ref()).cloned());
+            .map_or(&self.globals, |scope| &scope.slots);
+        if let Some(val) = table.read_cached(site) {
+            let val = val.clone();
+            self.push(val);
+            return Ok(());
+        }
+        self.get_global_by_name(name_idx)
+    }
+
+    /// `GetGlobal` when the name has to be looked up: the first read at a
+    /// site, a fallback to the caller’s globals, or an undefined name.
+    #[cold]
+    fn get_global_by_name(&mut self, name_idx: u16) -> Result<(), VMError> {
+        let name = self.name_constant(name_idx)?;
+        let site = self.active_closure().function.chunk.global_site(name_idx);
+        let found = match self.active_module_globals() {
+            Some(scope) => scope
+                .slots
+                .read(site, &name)
+                .or_else(|| self.globals.get(&name)),
+            None => self.globals.read(site, &name),
+        }
+        .cloned();
         match found {
             Some(val) => {
                 self.push(val);
@@ -898,74 +941,68 @@ impl VM {
     }
 
     pub(crate) fn handle_set_global(&mut self, name_idx: u16) -> Result<(), VMError> {
-        let name = self.name_constant(name_idx)?;
-        if !self.globals.contains_key(name.as_ref()) {
-            return Err(self.runtime_error_hint(
-                &format!("undefined variable: {}", name),
-                "use `:=` to declare new variables, or `=` to reassign an existing typed variable",
-            ));
-        }
-        self.reject_locked_global(&name, "change")?;
-        if let Some(false) = self.global_mutability.get(name.as_ref()) {
-            return Err(self.runtime_error_hint(
-                &format!("cannot assign to immutable variable `{}`", name),
-                "`=` binds immutably; declare it with `:=` to allow reassignment",
-            ));
-        }
-        let constraint = self
-            .global_type_constraints
-            .get(name.as_ref())
-            .and_then(|c| c.clone());
-        if let Some(expected) = constraint {
-            let actual = self.peek(0).effective_type_name();
-            if !type_matches(&expected, &actual) {
-                return Err(self.runtime_error_hint(
-                    &format!("type mismatch: expected {}, got {}", expected, actual),
-                    &format!("'{}' is locked to type {}", name, expected),
-                ));
+        let closure = match self.jit_frame_top().filter(|_| self.jit_executing.get()) {
+            Some(frame) => unsafe { &*frame.closure_raw },
+            None => &self.frames.last().unwrap().closure,
+        };
+        let chunk = &closure.function.chunk;
+        let val = self.peek(0).clone();
+        let name = || match chunk.constants[usize::from(name_idx)].repr() {
+            ValueRepr::String(s) => s.clone(),
+            _ => OxStr::default(),
+        };
+        match self.globals.assign(chunk.global_site(name_idx), name, val) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let name = self.name_constant(name_idx)?;
+                Err(self.global_error(&name, e, GlobalWrite::Assign))
             }
         }
-        let val = self.peek(0).clone();
-        self.globals.insert(name.to_string(), val);
-        self.jit.bump_global_version(name.as_str());
-        Ok(())
     }
 
-    /// A locked global can never be reassigned or declared again.
-    fn reject_locked_global(&self, name: &str, verb: &str) -> Result<(), VMError> {
-        if self.locked_globals.contains(name) {
-            return Err(self.runtime_error_hint(
+    /// The runtime error for a refused write to global `name`.
+    #[cold]
+    fn global_error(&self, name: &str, err: GlobalError, write: GlobalWrite) -> VMError {
+        let verb = match write {
+            GlobalWrite::Assign => "change",
+            GlobalWrite::Declare => "declare",
+        };
+        match err {
+            GlobalError::Undefined => self.runtime_error_hint(
+                &format!("undefined variable: {}", name),
+                "use `:=` to declare new variables, or `=` to reassign an existing typed variable",
+            ),
+            GlobalError::Locked => self.runtime_error_hint(
                 &format!("cannot {verb} locked variable `{name}`"),
                 "`lock` makes a variable permanently read-only: it can't be reassigned or \
                  overridden with `:=`; use a new name",
-            ));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn handle_define_global(&mut self, name_idx: u16) -> Result<(), VMError> {
-        let name = self.name_constant(name_idx)?;
-        self.reject_locked_global(&name, "declare")?;
-        let constraint = self
-            .global_type_constraints
-            .get(name.as_ref())
-            .and_then(|c| c.clone());
-        if let Some(expected) = constraint {
-            let actual = self.peek(0).effective_type_name();
-            if !type_matches(&expected, &actual) {
-                return Err(self.runtime_error_hint(
+            ),
+            GlobalError::Immutable => self.runtime_error_hint(
+                &format!("cannot assign to immutable variable `{}`", name),
+                "`=` binds immutably; declare it with `:=` to allow reassignment",
+            ),
+            GlobalError::Mismatch { expected, actual } => match write {
+                GlobalWrite::Assign => self.runtime_error_hint(
+                    &format!("type mismatch: expected {}, got {}", expected, actual),
+                    &format!("'{}' is locked to type {}", name, expected),
+                ),
+                GlobalWrite::Declare => self.runtime_error_hint(
                     &format!(
                         "type mismatch: '{}' is locked to {}, got {}",
                         name, expected, actual
                     ),
                     "use an explicit type annotation to change the locked type",
-                ));
-            }
+                ),
+            },
         }
+    }
+
+    pub(crate) fn handle_define_global(&mut self, name_idx: u16) -> Result<(), VMError> {
+        let name = self.name_constant(name_idx)?;
         let val = self.pop();
-        self.globals.insert(name.to_string(), val);
-        self.jit.bump_global_version(name.as_str());
-        Ok(())
+        self.globals
+            .define(&name, val)
+            .map_err(|e| self.global_error(&name, e, GlobalWrite::Declare))
     }
 
     /// `mode` is the `DefineGlobalTyped` operand: 0 for `x <T> = v`
@@ -977,20 +1014,16 @@ impl VM {
         type_idx: u16,
     ) -> Result<(), VMError> {
         let name = self.name_constant(name_idx)?;
-        self.reject_locked_global(&name, "declare")?;
         let type_name = self.current_constant(type_idx);
         let val = self.pop();
-        self.globals.insert(name.to_string(), val);
-        self.global_mutability.insert(name.to_string(), mode == 1);
-        if mode == 2 {
-            self.locked_globals.insert(name.to_string());
-        }
-        if let Some(tn) = type_name.as_string() {
-            self.global_type_constraints
-                .insert(name.to_string(), Some(tn.to_string()));
-        }
-        self.jit.bump_global_version(name.as_str());
-        Ok(())
+        self.globals
+            .define_typed(
+                &name,
+                val,
+                Binding::from_mode(mode),
+                type_name.as_string().map(|t| t.as_str()),
+            )
+            .map_err(|e| self.global_error(&name, e, GlobalWrite::Declare))
     }
 
     pub(crate) fn handle_get_upvalue(&mut self, idx: u16) -> Result<(), VMError> {
@@ -1112,7 +1145,7 @@ impl VM {
         def: Rc<crate::vm::value::ObjStructDef>,
         flat: &[Value],
     ) -> Result<(), VMError> {
-        let struct_name_str = def.name.clone();
+        let struct_name_str: &str = &def.name;
         let layout = self.field_layout_of(&def)?;
         let mut field_vec: Vec<Value> = layout.slots.iter().map(|_| Value::None).collect();
 
@@ -1121,9 +1154,9 @@ impl VM {
             if let Some(fname) = pair[0].as_string() {
                 if let Some(&idx) = layout.indices.get(fname.as_ref()) {
                     if layout.slots[idx].2
-                        && self.active_closure_method_of().is_none_or(|owner| {
-                            !self.struct_chain_contains(&struct_name_str, owner)
-                        })
+                        && self
+                            .active_closure_method_of()
+                            .is_none_or(|owner| !self.struct_chain_contains(struct_name_str, owner))
                     {
                         return Err(self.runtime_error_hint(
                             &format!(
@@ -1134,7 +1167,7 @@ impl VM {
                         ));
                     }
                     field_vec[idx] = self.check_field_value(
-                        &struct_name_str,
+                        struct_name_str,
                         fname,
                         &layout.slots[idx].1,
                         pair[1].clone(),
@@ -1177,12 +1210,8 @@ impl VM {
             ));
         }
 
-        self.push(Value::StructInstance(Rc::new(ObjStructInstance::new(
-            struct_name_str,
-            field_vec,
-            layout,
-            def,
-        ))));
+        let instance = ObjStructInstance::new(field_vec, layout, Rc::clone(&def));
+        self.push(Value::StructInstance(Rc::new(instance)));
         Ok(())
     }
 
@@ -1337,15 +1366,15 @@ impl VM {
                 ))),
             },
             ValueRepr::StructInstance(inst) => {
-                if let Some(&idx) = inst.layout.indices.get(fname.as_ref()) {
-                    if inst.layout.slots[idx].2 && !self.hidden_field_access_allowed(inst) {
-                        return Err(self.hidden_field_error(fname, &inst.struct_name));
+                if let Some(&idx) = inst.layout().indices.get(fname.as_ref()) {
+                    if inst.layout().slots[idx].2 && !self.hidden_field_access_allowed(inst) {
+                        return Err(self.hidden_field_error(fname, inst.struct_name()));
                     }
                     return Ok(inst.get_field(idx));
                 }
                 let method_val = if let Some(def) = self
                     .globals
-                    .get(&inst.struct_name)
+                    .get(inst.struct_name())
                     .and_then(|v| v.as_struct_def())
                 {
                     let methods = def.methods.borrow();
@@ -1357,7 +1386,7 @@ impl VM {
                     Ok(method)
                 } else {
                     Err(self.runtime_error_hint(
-                        &format!("field '{}' not found on {}", fname, inst.struct_name),
+                        &format!("field '{}' not found on {}", fname, inst.struct_name()),
                         "check the struct definition for available fields and methods",
                     ))
                 }
@@ -1378,16 +1407,16 @@ impl VM {
                 }
             }
             ValueRepr::ErrorValue(data) => match fname.as_str() {
-                "msg" => Ok(Value::String(Rc::clone(&data.msg))),
+                "msg" => Ok(Value::String(data.msg.clone())),
                 "tag" => Ok(match &data.tag {
-                    Some(t) => Value::String(Rc::clone(t)),
+                    Some(t) => Value::String(t.clone()),
                     None => Value::None,
                 }),
                 _ => Err(self.runtime_error(&format!("ErrorValue has no field '{}'", fname))),
             },
             ValueRepr::Map(entries) => {
                 let entries = entries.borrow();
-                let key = Value::String(Rc::clone(fname));
+                let key = Value::String(fname.clone());
                 match entries.get(&key) {
                     Some(v) => Ok(v.clone()),
                     None => Err(self.runtime_error_hint(
@@ -1402,15 +1431,16 @@ impl VM {
                 let variant = def
                     .variants
                     .iter()
-                    .find(|v| v.name.as_str() == fname.as_ref());
+                    .enumerate()
+                    .find(|(_, v)| v.name.as_str() == fname.as_ref());
                 match variant {
-                    Some(v) => match &v.kind {
-                        crate::vm::value::VmEnumVariantKind::Unit(disc) => Ok(Value::EnumInstance(
-                            Rc::new(crate::vm::value::ObjEnumInstance {
-                                enum_name: def.name.clone(),
-                                variant_name: v.name.clone(),
-                                payload: crate::vm::value::VmEnumPayload::Unit(disc.clone()),
-                            }),
+                    Some((vi, v)) => match &v.kind {
+                        crate::vm::value::VmEnumVariantKind::Unit(_) => Ok(Value::EnumInstance(
+                            Rc::new(crate::vm::value::ObjEnumInstance::new(
+                                Rc::clone(def),
+                                vi,
+                                Vec::new(),
+                            )),
                         )),
                         crate::vm::value::VmEnumVariantKind::Tuple(_) => Err(self
                             .runtime_error_hint(
@@ -1434,57 +1464,38 @@ impl VM {
                 }
             }
             ValueRepr::EnumInstance(inst) => {
+                use crate::vm::value::{VmEnumPayload, VmEnumVariantKind};
                 let name = fname.as_str();
                 match name {
-                    "name" => Ok(Value::String(rc_str(inst.variant_name.as_str()))),
-                    "value" => match &inst.payload {
-                        crate::vm::value::VmEnumPayload::Unit(Some(v)) => Ok(v.clone()),
-                        crate::vm::value::VmEnumPayload::Unit(None) => Ok(Value::None),
+                    "name" => Ok(Value::String(rc_str(inst.variant_name()))),
+                    "value" => match inst.payload() {
+                        VmEnumPayload::Unit(v) => Ok(v.cloned().unwrap_or(Value::None)),
                         _ => Err(self.runtime_error(".value is only defined on unit variants")),
                     },
-                    other => match &inst.payload {
-                        crate::vm::value::VmEnumPayload::Tuple(items) => {
-                            let idx_opt = other.parse::<usize>().ok().or_else(|| {
-                                self.globals.get(&inst.enum_name).and_then(|gv| {
-                                    if let Some(def) = gv.as_enum_def() {
-                                        def.variants
-                                            .iter()
-                                            .find(|v| v.name == inst.variant_name)
-                                            .and_then(|v| match &v.kind {
-                                                crate::vm::value::VmEnumVariantKind::Tuple(
-                                                    names,
-                                                ) => names.iter().position(|n| n == other),
-                                                _ => None,
-                                            })
-                                    } else {
-                                        None
-                                    }
-                                })
-                            });
-                            match idx_opt.and_then(|i| items.get(i).cloned()) {
-                                Some(v) => Ok(v),
-                                None => Err(self.runtime_error(&format!(
-                                    "tuple variant {}.{} has no field '{}'",
-                                    inst.enum_name, inst.variant_name, other
-                                ))),
-                            }
+                    other => {
+                        let (kind, names) = match &inst.variant_def().kind {
+                            VmEnumVariantKind::Tuple(names) => ("tuple", names.as_slice()),
+                            VmEnumVariantKind::Struct(names) => ("struct", names.as_slice()),
+                            VmEnumVariantKind::Unit(_) => ("unit", &[][..]),
+                        };
+                        let idx = match kind {
+                            "tuple" => other
+                                .parse::<usize>()
+                                .ok()
+                                .or_else(|| names.iter().position(|n| n == other)),
+                            _ => names.iter().position(|n| n == other),
+                        };
+                        match idx.and_then(|i| inst.values().get(i)) {
+                            Some(v) => Ok(v.clone()),
+                            None => Err(self.runtime_error(&format!(
+                                "{} variant {}.{} has no field '{}'",
+                                kind,
+                                inst.enum_name(),
+                                inst.variant_name(),
+                                other
+                            ))),
                         }
-                        crate::vm::value::VmEnumPayload::Struct(fields) => {
-                            match fields.iter().find(|(k, _)| k == other) {
-                                Some((_, v)) => Ok(v.clone()),
-                                None => Err(self.runtime_error(&format!(
-                                    "struct variant {}.{} has no field '{}'",
-                                    inst.enum_name, inst.variant_name, other
-                                ))),
-                            }
-                        }
-                        crate::vm::value::VmEnumPayload::Unit(_) => {
-                            Err(self.runtime_error(&format!(
-                                "unit variant {}.{} has no field '{}'",
-                                inst.enum_name, inst.variant_name, other
-                            )))
-                        }
-                    },
+                    }
                 }
             }
             ValueRepr::Wrapped(inner) => match fname.as_str() {
@@ -1515,7 +1526,7 @@ impl VM {
         let Some(owner) = self.active_closure().function.method_of.as_deref() else {
             return false;
         };
-        self.struct_chain_contains(&inst.struct_name, owner)
+        self.struct_chain_contains(inst.struct_name(), owner)
     }
 
     /// `method_of` of the innermost activation, interpreted or JIT'd.
@@ -1583,24 +1594,24 @@ impl VM {
                 "build a new vector instead, e.g. v = vec2(5, v.y)",
             )),
             ValueRepr::StructInstance(inst) => {
-                if let Some(&idx) = inst.layout.indices.get(fname.as_ref()) {
+                if let Some(&idx) = inst.layout().indices.get(fname.as_ref()) {
                     if inst.locked.get() {
                         return Err(self.locked_value_error(&object));
                     }
-                    if inst.layout.slots[idx].2 && !self.hidden_field_access_allowed(inst) {
-                        return Err(self.hidden_field_error(fname, &inst.struct_name));
+                    if inst.layout().slots[idx].2 && !self.hidden_field_access_allowed(inst) {
+                        return Err(self.hidden_field_error(fname, inst.struct_name()));
                     }
                     let value = self.check_field_value(
-                        &inst.struct_name,
+                        inst.struct_name(),
                         fname,
-                        &inst.layout.slots[idx].1,
+                        &inst.layout().slots[idx].1,
                         value,
                     )?;
                     inst.set_field(idx, value);
                     Ok(())
                 } else {
                     Err(self.runtime_error_hint(
-                        &format!("field '{}' not declared on {}", fname, inst.struct_name),
+                        &format!("field '{}' not declared on {}", fname, inst.struct_name()),
                         "check the struct definition for available fields",
                     ))
                 }
@@ -1609,7 +1620,7 @@ impl VM {
                 if entries.borrow().is_locked() {
                     return Err(self.locked_value_error(&object));
                 }
-                let key = Value::String(Rc::clone(fname));
+                let key = Value::String(fname.clone());
                 entries.borrow_mut().insert(key, value);
                 Ok(())
             }
@@ -1707,10 +1718,10 @@ impl VM {
         let closure = Rc::new(ObjClosure {
             function: Rc::clone(&template.function),
             upvalues,
-            module_globals: crate::vm::value::ModuleGlobals::from(
+            module_globals: crate::vm::value::ModuleGlobals::from_scope(
                 template
                     .module_globals
-                    .get()
+                    .scope()
                     .or_else(|| self.active_module_globals_rc()),
             ),
             call_count: std::cell::Cell::new(0),
@@ -1756,7 +1767,7 @@ impl VM {
             })
             .collect();
         let closed = crate::vm::value::ObjClosure::closed(Rc::clone(&c.function), vals);
-        closed.module_globals.set(c.module_globals.get());
+        closed.module_globals.set_scope(c.module_globals.scope());
         self.stack[start] = Value::Closure(Rc::new(closed));
     }
 
@@ -1845,7 +1856,7 @@ impl VM {
         &mut self,
         closure_raw: *const ObjClosure,
         slot_offset: usize,
-        module_globals: *const HashMap<String, Value>,
+        module_globals: *const ModuleScope,
         line: u32,
     ) {
         let len = self.jit_frame_view.len;
@@ -2056,7 +2067,7 @@ impl VM {
     /// The module scope of the innermost activation. A JIT frame's answer is
     /// authoritative, including "none".
     #[inline(always)]
-    fn active_module_globals(&self) -> Option<&HashMap<String, Value>> {
+    fn active_module_globals(&self) -> Option<&ModuleScope> {
         if self.jit_executing.get()
             && let Some(frame) = self.jit_frame_top()
         {
@@ -2067,28 +2078,13 @@ impl VM {
 
     /// Owned-`Rc` variant of `active_module_globals` for call paths that
     /// store the dict in a new `CallFrame`/`ObjClosure`.
-    fn active_module_globals_rc(&self) -> Option<Rc<HashMap<String, Value>>> {
+    fn active_module_globals_rc(&self) -> Option<Rc<ModuleScope>> {
         if self.jit_executing.get()
             && let Some(frame) = self.jit_frame_top()
         {
             return unsafe { mg_rc(frame.module_globals) };
         }
         self.frames.last().and_then(|f| f.module_globals.clone())
-    }
-
-    /// Presence-only test for `active_module_globals`. Only called from JIT code.
-    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
-    #[inline(always)]
-    pub(crate) fn has_active_module_globals(&self) -> bool {
-        if self.jit_executing.get()
-            && let Some(frame) = self.jit_frame_top()
-        {
-            return !frame.module_globals.is_null();
-        }
-        self.frames
-            .last()
-            .map(|f| f.module_globals.is_some())
-            .unwrap_or(false)
     }
 
     fn format_error_coded(
@@ -2428,7 +2424,7 @@ impl VM {
     /// Map keys and set elements must have a hashable projection; non-hashable
     /// keys are refused.
     pub(crate) fn require_hashable_key(&self, key: &Value, what: &str) -> Result<(), VMError> {
-        if key.try_hash_key().is_some() {
+        if key.is_hashable() {
             return Ok(());
         }
         Err(self.runtime_error_coded(
@@ -2693,6 +2689,13 @@ impl VM {
                 OpCode::SetGlobal => {
                     let idx = self.frames[frame_idx].read_u16();
                     self.handle_set_global(idx)?;
+                    // Statement assignments discard the retained result.
+                    let frame = &mut self.frames[frame_idx];
+                    if frame.closure.function.chunk.code.get(frame.ip) == Some(&(OpCode::Pop as u8))
+                    {
+                        frame.ip += 1;
+                        self.pop_fast();
+                    }
                 }
                 OpCode::DefineGlobal => {
                     let idx = self.frames[frame_idx].read_u16();
@@ -2928,10 +2931,10 @@ impl VM {
                     if has_tag == 1 {
                         let tag = self.pop();
                         let value = self.pop();
-                        let tag_str: Rc<String> = if let Some(s) = tag.as_string() {
-                            Rc::clone(s)
+                        let tag_str: OxStr = if let Some(s) = tag.as_string() {
+                            s.clone()
                         } else {
-                            Rc::new(format!("{}", tag))
+                            rc_str(format!("{}", tag))
                         };
                         self.push(Value::ErrorValue(Rc::new(ErrorValueData {
                             msg: rc_str(format!("{}", value)),
@@ -3126,6 +3129,12 @@ impl VM {
                     }
                 }
 
+                OpCode::IterPrep => {
+                    let iterable = self.pop();
+                    let prepared = iter_prep(iterable);
+                    self.push(prepared);
+                }
+
                 OpCode::IterLen => {
                     let iterable = self.pop();
                     let len = self.iter_len(&iterable)?;
@@ -3193,11 +3202,7 @@ impl VM {
                     let name_idx = self.frames[frame_idx].read_u16();
                     let name = self.frames[frame_idx].read_constant(name_idx).clone();
                     if let Some(var_name) = name.as_string() {
-                        let is_mut = self
-                            .global_mutability
-                            .get(var_name.as_ref())
-                            .copied()
-                            .unwrap_or(true);
+                        let is_mut = self.globals.is_mutable(var_name.as_ref());
                         self.push(Value::Boolean(is_mut));
                     } else {
                         self.push(Value::Boolean(true));
@@ -3225,7 +3230,7 @@ impl VM {
                             ("None", Value::None) => true,
                             ("fun", Value::Closure(_)) => true,
                             ("fun", Value::Builtin(_)) => true,
-                            (name, Value::StructInstance(inst)) => inst.struct_name == name,
+                            (name, Value::StructInstance(inst)) => inst.struct_name() == name,
                             _ => false,
                         };
                         self.push(Value::Boolean(matches));
@@ -3238,8 +3243,7 @@ impl VM {
                     let name_idx = self.frames[frame_idx].read_u16();
                     let name = self.frames[frame_idx].read_constant(name_idx).clone();
                     if let Some(var_name) = name.as_string() {
-                        let has_constraint =
-                            self.global_type_constraints.contains_key(var_name.as_ref());
+                        let has_constraint = self.globals.is_typed(var_name.as_ref());
                         self.push(Value::Boolean(!has_constraint));
                     } else {
                         self.push(Value::Boolean(true));
@@ -3259,18 +3263,17 @@ impl VM {
                         let variant = def
                             .variants
                             .iter()
-                            .find(|v| v.name.as_str() == vname.as_ref());
+                            .enumerate()
+                            .find(|(_, v)| v.name.as_str() == vname.as_ref());
                         match variant {
-                            Some(v) => {
-                                if let crate::vm::value::VmEnumVariantKind::Unit(disc) = &v.kind {
+                            Some((vi, v)) => {
+                                if let crate::vm::value::VmEnumVariantKind::Unit(_) = &v.kind {
                                     self.push(Value::EnumInstance(Rc::new(
-                                        crate::vm::value::ObjEnumInstance {
-                                            enum_name: def.name.clone(),
-                                            variant_name: v.name.clone(),
-                                            payload: crate::vm::value::VmEnumPayload::Unit(
-                                                disc.clone(),
-                                            ),
-                                        },
+                                        crate::vm::value::ObjEnumInstance::new(
+                                            Rc::clone(def),
+                                            vi,
+                                            Vec::new(),
+                                        ),
                                     )));
                                 } else {
                                     return Err(self.runtime_error(&format!(
@@ -3301,7 +3304,7 @@ impl VM {
                     let args: Vec<Value> = self.stack_drain_from(start);
                     let enum_val = self.pop();
                     let vname = if let Some(s) = variant_name.as_string() {
-                        Rc::clone(s)
+                        s.clone()
                     } else {
                         return Err(self.runtime_error("expected variant name string"));
                     };
@@ -3309,9 +3312,10 @@ impl VM {
                         let variant = def
                             .variants
                             .iter()
-                            .find(|v| v.name.as_str() == vname.as_ref());
+                            .enumerate()
+                            .find(|(_, v)| v.name.as_str() == vname.as_ref());
                         match variant {
-                            Some(v) => {
+                            Some((vi, v)) => {
                                 if let crate::vm::value::VmEnumVariantKind::Tuple(expected) =
                                     &v.kind
                                 {
@@ -3327,11 +3331,11 @@ impl VM {
                                     let args =
                                         self.check_variant_args(&def.name, v, expected, args)?;
                                     self.push(Value::EnumInstance(Rc::new(
-                                        crate::vm::value::ObjEnumInstance {
-                                            enum_name: def.name.clone(),
-                                            variant_name: v.name.clone(),
-                                            payload: crate::vm::value::VmEnumPayload::Tuple(args),
-                                        },
+                                        crate::vm::value::ObjEnumInstance::new(
+                                            Rc::clone(def),
+                                            vi,
+                                            args,
+                                        ),
                                     )));
                                 } else {
                                     return Err(self.runtime_error(&format!(
@@ -3360,15 +3364,9 @@ impl VM {
                     let variant_name = self.frames[frame_idx].read_constant(variant_idx).clone();
                     let start = self.stack.len() - field_count * 2;
                     let flat: Vec<Value> = self.stack_drain_from(start);
-                    let mut fields: Vec<(String, Value)> = Vec::new();
-                    for pair in flat.chunks(2) {
-                        if let Some(fname) = pair[0].as_string() {
-                            fields.push((fname.to_string(), pair[1].clone()));
-                        }
-                    }
                     let enum_val = self.pop();
                     let vname = if let Some(s) = variant_name.as_string() {
-                        Rc::clone(s)
+                        s.clone()
                     } else {
                         return Err(self.runtime_error("expected variant name string"));
                     };
@@ -3376,44 +3374,58 @@ impl VM {
                         let variant = def
                             .variants
                             .iter()
-                            .find(|v| v.name.as_str() == vname.as_ref());
+                            .enumerate()
+                            .find(|(_, v)| v.name.as_str() == vname.as_ref());
                         match variant {
-                            Some(v) => {
+                            Some((vi, v)) => {
                                 if let crate::vm::value::VmEnumVariantKind::Struct(expected) =
                                     &v.kind
                                 {
-                                    if expected.len() != fields.len() {
+                                    if expected.len() != field_count {
                                         return Err(self.runtime_error(&format!(
                                             "struct variant {}.{} expects {} fields, got {}",
                                             def.name,
                                             v.name,
                                             expected.len(),
-                                            fields.len()
+                                            field_count
                                         )));
                                     }
-                                    for (fname, value) in fields.iter_mut() {
+                                    let owner = format!("{}.{}", def.name, v.name);
+                                    let mut slots: Vec<Option<Value>> = vec![None; expected.len()];
+                                    for pair in flat.chunks(2) {
+                                        let fname = pair[0].as_string().map_or("", |s| s.as_str());
                                         let Some(i) = expected.iter().position(|n| n == fname)
                                         else {
                                             return Err(self.runtime_error(&format!(
-                                                "struct variant {}.{} has no field '{}'",
-                                                def.name, v.name, fname
+                                                "struct variant {owner} has no field '{fname}'"
                                             )));
                                         };
-                                        if let Some(ty) = v.field_types.get(i) {
-                                            let owner = format!("{}.{}", def.name, v.name);
-                                            let checked = std::mem::replace(value, Value::None);
-                                            *value =
-                                                self.check_field_value(&owner, fname, ty, checked)?;
+                                        if slots[i].is_some() {
+                                            return Err(self.runtime_error(&format!(
+                                                "struct variant {owner} sets field '{fname}' twice"
+                                            )));
                                         }
+                                        let value = match v.field_types.get(i) {
+                                            Some(ty) => self.check_field_value(
+                                                &owner,
+                                                fname,
+                                                ty,
+                                                pair[1].clone(),
+                                            )?,
+                                            None => pair[1].clone(),
+                                        };
+                                        slots[i] = Some(value);
                                     }
+                                    let values: Vec<Value> = slots
+                                        .into_iter()
+                                        .map(|v| v.unwrap_or(Value::None))
+                                        .collect();
                                     self.push(Value::EnumInstance(Rc::new(
-                                        crate::vm::value::ObjEnumInstance {
-                                            enum_name: def.name.clone(),
-                                            variant_name: v.name.clone(),
-                                            payload: crate::vm::value::VmEnumPayload::Struct(
-                                                fields,
-                                            ),
-                                        },
+                                        crate::vm::value::ObjEnumInstance::new(
+                                            Rc::clone(def),
+                                            vi,
+                                            values,
+                                        ),
                                     )));
                                 } else {
                                     return Err(self.runtime_error(&format!(
@@ -3543,12 +3555,7 @@ impl VM {
             (Value::Float(l), Value::Float(r)) => Ok(Value::Float(l + r)),
             (Value::Integer(l), Value::Float(r)) => Ok(Value::Float(*l as f64 + r)),
             (Value::Float(l), Value::Integer(r)) => Ok(Value::Float(l + *r as f64)),
-            (Value::String(l), Value::String(r)) => {
-                let mut s = String::with_capacity(l.len() + r.len());
-                s.push_str(l);
-                s.push_str(r);
-                Ok(Value::String(rc_str(s)))
-            }
+            (Value::String(l), Value::String(r)) => Ok(Value::String(l.concat(r))),
             (Value::Byte(l), Value::Byte(r)) => {
                 Ok(Value::Integer((*l as i64).wrapping_add(*r as i64)))
             }
@@ -3893,6 +3900,50 @@ impl VM {
         }
     }
 
+    /// Calls builtin `func` with the top `arg_count` stack values as its
+    /// arguments, replacing them and the callee below them with the result.
+    pub(crate) fn call_builtin(
+        &mut self,
+        func: BuiltinFn,
+        arg_count: usize,
+    ) -> Result<(), VMError> {
+        let start = self.stack.len() - arg_count;
+        let result =
+            if arg_count == 2 && std::ptr::fn_addr_eq(func, builtins::builtin_push as BuiltinFn) {
+                let value = self.pop();
+                let target = self.pop();
+                self.pop();
+                builtins::push_value(&target, value).unwrap_or_else(|e| e)
+            } else {
+                let is_spawn = std::ptr::fn_addr_eq(
+                    func,
+                    crate::concurrent::builtin_spawn as fn(&[Value]) -> Value,
+                );
+                if is_spawn {
+                    self.snapshot_spawn_closure(start);
+                }
+                let result = if is_spawn {
+                    crate::concurrent::spawn_with_vm(self, &self.stack[start..])
+                } else if let Some(with_vm) = crate::concurrent::with_vm(func) {
+                    with_vm(self, &self.stack[start..])
+                } else {
+                    func(&self.stack[start..])
+                };
+                self.stack_truncate(start - 1);
+                result
+            };
+        if let Value::Error(ref msg) = result {
+            return Err(VMError {
+                message: msg.to_string(),
+                line: self.current_line(),
+                code: crate::diagnostics::registry::RUNTIME_ERROR,
+                tag: None,
+            });
+        }
+        self.push(result);
+        Ok(())
+    }
+
     pub(crate) fn call_value(
         &mut self,
         arg_count: usize,
@@ -3903,7 +3954,7 @@ impl VM {
 
         match callee.repr() {
             ValueRepr::Closure(closure) => {
-                let module_globals = closure.module_globals.get();
+                let module_globals = closure.module_globals.scope();
                 self.call_closure(Rc::clone(closure), arg_count, named_args, module_globals)
             }
             ValueRepr::Native(native) => {
@@ -3931,46 +3982,20 @@ impl VM {
                         "named arguments are not supported for built-in functions",
                     ));
                 }
-
-                let start = self.stack.len() - arg_count;
-                let is_spawn = std::ptr::fn_addr_eq(
-                    func,
-                    crate::concurrent::builtin_spawn as fn(&[Value]) -> Value,
-                );
-                if is_spawn {
-                    self.snapshot_spawn_closure(start);
-                }
-                let result = if is_spawn {
-                    crate::concurrent::spawn_with_vm(self, &self.stack[start..])
-                } else if let Some(with_vm) = crate::concurrent::with_vm(func) {
-                    with_vm(self, &self.stack[start..])
-                } else {
-                    func(&self.stack[start..])
-                };
-                self.stack_truncate(start - 1);
-                if let Value::Error(ref msg) = result {
-                    return Err(VMError {
-                        message: msg.to_string(),
-                        line: self.current_line(),
-                        code: crate::diagnostics::registry::RUNTIME_ERROR,
-                        tag: None,
-                    });
-                }
-                self.push(result);
-                Ok(())
+                self.call_builtin(func, arg_count)
             }
             ValueRepr::StructDef(def) => {
                 let start = self.stack.len() - arg_count;
                 let args: Vec<Value> = self.stack_drain_from(start);
                 self.pop();
 
-                let def_name = def.name.clone();
+                let def_name: &str = &def.name;
                 let layout = self.field_layout_of(def)?;
                 let mut field_vec: Vec<Value> = Vec::with_capacity(layout.slots.len());
                 let mut missing: Vec<String> = Vec::new();
                 let outside = self
                     .active_closure_method_of()
-                    .is_none_or(|owner| !self.struct_chain_contains(&def_name, owner));
+                    .is_none_or(|owner| !self.struct_chain_contains(def_name, owner));
                 for (i, slot) in layout.slots.iter().enumerate() {
                     let supplied_here =
                         i < args.len() || named_args.iter().any(|(n, _)| *n == slot.0);
@@ -3984,9 +4009,9 @@ impl VM {
                         ));
                     }
                     let val = if i < args.len() {
-                        self.check_field_value(&def_name, &slot.0, &slot.1, args[i].clone())?
+                        self.check_field_value(def_name, &slot.0, &slot.1, args[i].clone())?
                     } else if let Some((_, v)) = named_args.iter().find(|(n, _)| *n == slot.0) {
-                        self.check_field_value(&def_name, &slot.0, &slot.1, v.clone())?
+                        self.check_field_value(def_name, &slot.0, &slot.1, v.clone())?
                     } else {
                         if !Self::field_is_optional(&slot.1) {
                             missing.push(format!("`{}`", slot.0));
@@ -4024,12 +4049,8 @@ impl VM {
                     ));
                 }
 
-                self.push(Value::StructInstance(Rc::new(ObjStructInstance::new(
-                    def_name,
-                    field_vec,
-                    layout,
-                    Rc::clone(def),
-                ))));
+                let instance = ObjStructInstance::new(field_vec, layout, Rc::clone(def));
+                self.push(Value::StructInstance(Rc::new(instance)));
                 Ok(())
             }
             _ => Err(self.runtime_error_hint(
@@ -4069,7 +4090,7 @@ impl VM {
         &mut self,
         closure: Rc<ObjClosure>,
         arg_count: usize,
-        module_globals: Option<Rc<HashMap<String, Value>>>,
+        module_globals: Option<Rc<ModuleScope>>,
     ) -> Result<(), VMError> {
         let instance_idx = self.stack.len() - 1 - arg_count;
         let instance = self.stack[instance_idx].clone();
@@ -4090,7 +4111,7 @@ impl VM {
 
         match instance.repr() {
             ValueRepr::StructInstance(inst) => {
-                let field_val = if let Some(&idx) = inst.layout.indices.get(method_name) {
+                let field_val = if let Some(&idx) = inst.layout().indices.get(method_name) {
                     Some(inst.get_field(idx))
                 } else {
                     None
@@ -4104,12 +4125,16 @@ impl VM {
                     .find_method_on_def(&inst.def, method_name)
                     .ok_or_else(|| {
                         self.runtime_error_hint(
-                            &format!("method '{}' not found on {}", method_name, inst.struct_name),
+                            &format!(
+                                "method '{}' not found on {}",
+                                method_name,
+                                inst.struct_name()
+                            ),
                             "check the struct definition and its parent for available methods",
                         )
                     })?;
 
-                let owning_module_globals = inst.def.module_globals.get();
+                let owning_module_globals = inst.def.module_globals.scope();
 
                 if let Some(closure) = method.as_closure().cloned() {
                     self.stack[instance_idx] = Value::Closure(Rc::clone(&closure));
@@ -4123,7 +4148,11 @@ impl VM {
                 }
 
                 Err(self.runtime_error_hint(
-                    &format!("method '{}' not found on {}", method_name, inst.struct_name),
+                    &format!(
+                        "method '{}' not found on {}",
+                        method_name,
+                        inst.struct_name()
+                    ),
                     "check the struct definition for available methods",
                 ))
             }
@@ -4166,7 +4195,7 @@ impl VM {
                             closure,
                             arg_count,
                             named_args,
-                            Some(Rc::clone(&m.globals)),
+                            Some(Rc::clone(&m.scope)),
                         );
                     }
                     return self.call_value(arg_count, named_args);
@@ -4177,10 +4206,14 @@ impl VM {
                 ))
             }
             ValueRepr::EnumDef(def) => {
-                let variant = def.variants.iter().find(|v| v.name == method_name).cloned();
+                let variant = def
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .find(|(_, v)| v.name == method_name);
                 match variant {
-                    Some(v) => match v.kind {
-                        crate::vm::value::VmEnumVariantKind::Tuple(ref expected) => {
+                    Some((vi, v)) => match &v.kind {
+                        crate::vm::value::VmEnumVariantKind::Tuple(expected) => {
                             if expected.len() != arg_count {
                                 return Err(self.runtime_error(&format!(
                                     "tuple variant {}.{} expects {} arguments, got {}",
@@ -4193,13 +4226,9 @@ impl VM {
                             let start = self.stack.len() - arg_count;
                             let args: Vec<Value> = self.stack_drain_from(start);
                             self.pop();
-                            let args = self.check_variant_args(&def.name, &v, expected, args)?;
+                            let args = self.check_variant_args(&def.name, v, expected, args)?;
                             self.push(Value::EnumInstance(Rc::new(
-                                crate::vm::value::ObjEnumInstance {
-                                    enum_name: def.name.clone(),
-                                    variant_name: v.name.clone(),
-                                    payload: crate::vm::value::VmEnumPayload::Tuple(args),
-                                },
+                                crate::vm::value::ObjEnumInstance::new(Rc::clone(def), vi, args),
                             )));
                             Ok(())
                         }
@@ -4237,6 +4266,19 @@ impl VM {
     /// Resolve a struct def by name (from globals).
     #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     #[inline(always)]
+    /// The enum named `name` in the main script's globals or the running module's.
+    pub(crate) fn get_enum_def(&self, name: &str) -> Option<Rc<crate::vm::value::ObjEnumDef>> {
+        if let Some(Value::EnumDef(def)) = self.globals.get(name) {
+            return Some(Rc::clone(def));
+        }
+        if let Some(mg) = self.active_module_globals()
+            && let Some(Value::EnumDef(def)) = mg.get(name)
+        {
+            return Some(Rc::clone(def));
+        }
+        None
+    }
+
     pub(crate) fn get_struct_def(&self, name: &str) -> Option<Rc<crate::vm::value::ObjStructDef>> {
         if let Some(Value::StructDef(def)) = self.globals.get(name) {
             return Some(Rc::clone(def));
@@ -4256,7 +4298,7 @@ impl VM {
         def: &Rc<crate::vm::value::ObjStructDef>,
     ) -> Option<Rc<crate::vm::value::ObjStructDef>> {
         let parent = def.parent.as_ref()?;
-        if let Some(mg) = def.module_globals.get()
+        if let Some(mg) = def.module_globals.scope()
             && let Some(Value::StructDef(pd)) = mg.get(parent)
         {
             return Some(Rc::clone(pd));
@@ -4363,7 +4405,7 @@ impl VM {
         let expected = closure.function.arity as usize;
         let slot_offset = self.stack.len() - expected - 1;
         let stop_depth = self.frames.len();
-        let inherited_mg = closure.module_globals.as_ptr();
+        let inherited_mg = closure.module_globals.scope_ptr();
         let entry_line = closure.function.chunk.lines.first().copied().unwrap_or(0);
         self.jit_frame_push_raw(Rc::as_ptr(closure), slot_offset, inherited_mg, entry_line);
         let vm_ptr = self as *mut VM;
@@ -4411,7 +4453,7 @@ impl VM {
     fn lean_self_name_current(
         &self,
         closure: &Rc<ObjClosure>,
-        module_globals: Option<&HashMap<String, Value>>,
+        module_globals: Option<&ModuleScope>,
     ) -> bool {
         let Some(name) = closure.function.name.as_deref() else {
             return false;
@@ -4427,7 +4469,7 @@ impl VM {
         closure: Rc<ObjClosure>,
         arg_count: usize,
         named_args: &[(String, Value)],
-        module_globals: Option<Rc<HashMap<String, Value>>>,
+        module_globals: Option<Rc<ModuleScope>>,
     ) -> Result<(), VMError> {
         if crate::concurrent::cancelled() {
             return Err(self.runtime_error("task cancelled"));
@@ -4535,7 +4577,7 @@ impl VM {
 
         let slot_offset = self.stack.len() - expected - 1;
 
-        let inherited_mg = module_globals.or_else(|| closure.module_globals.get());
+        let inherited_mg = module_globals.or_else(|| closure.module_globals.scope());
 
         let stop_depth = self.frames.len();
 
@@ -4709,13 +4751,24 @@ impl VM {
     }
 
     /// Length of an iterable for an `each` loop. `[it] -> len`.
+    ///
+    /// Maps and sets close the gaps removals left, so `iter_get` and
+    /// `iter_entry` reach each position directly.
     pub(crate) fn iter_len(&self, iterable: &Value) -> Result<i64, VMError> {
         match iterable.repr() {
             ValueRepr::Array(a) => Ok(a.borrow().len() as i64),
-            ValueRepr::String(s) => Ok(s.chars().count() as i64),
+            ValueRepr::String(s) => Ok(s.char_len() as i64),
             ValueRepr::Tuple(t) => Ok(t.len() as i64),
-            ValueRepr::Set(s) => Ok(s.borrow().len() as i64),
-            ValueRepr::Map(m) => Ok(m.borrow().len() as i64),
+            ValueRepr::Set(s) => {
+                let mut s = s.borrow_mut();
+                s.compact();
+                Ok(s.len() as i64)
+            }
+            ValueRepr::Map(m) => {
+                let mut m = m.borrow_mut();
+                m.compact();
+                Ok(m.len() as i64)
+            }
             _ => Err(self.runtime_error_hint(
                 &format!("cannot iterate over {}", iterable.type_name()),
                 "each loops work with arrays, tuples, strings, sets, and maps",
@@ -4740,7 +4793,7 @@ impl VM {
                 ValueRepr::Integer(i) => i as usize,
                 _ => return Err(self.runtime_error("index must be integer")),
             };
-            return Ok(match borrowed.entries().get(idx) {
+            return Ok(match borrowed.get_index(idx) {
                 Some((k, v)) => (k.clone(), v.clone()),
                 None => (Value::None, Value::None),
             });
@@ -4756,17 +4809,16 @@ impl VM {
             _ => return Err(self.runtime_error("index must be integer")),
         };
         Ok(match iterable.repr() {
-            ValueRepr::Array(a) => a.borrow().get(idx).cloned().unwrap_or(Value::None),
+            ValueRepr::Array(a) => a.borrow().get(idx).unwrap_or(Value::None),
             ValueRepr::String(s) => s
-                .chars()
-                .nth(idx)
-                .map(|c| Value::String(rc_str(c.to_string())))
+                .char_at(idx)
+                .map(|c| Value::String(OxStr::from_char(c)))
                 .unwrap_or(Value::None),
             ValueRepr::Tuple(t) => t.get(idx).cloned().unwrap_or(Value::None),
-            ValueRepr::Set(s) => s.borrow().items().get(idx).cloned().unwrap_or(Value::None),
+            ValueRepr::Set(s) => s.borrow().get_index(idx).cloned().unwrap_or(Value::None),
             ValueRepr::Map(m) => {
                 let borrowed = m.borrow();
-                if let Some((k, v)) = borrowed.entries().get(idx) {
+                if let Some((k, v)) = borrowed.get_index(idx) {
                     Value::Tuple(Rc::new(vec![k.clone(), v.clone()].into()))
                 } else {
                     Value::None
@@ -4813,12 +4865,12 @@ impl VM {
             (Value::Array(arr), Value::Integer(i)) => {
                 let borrowed = arr.borrow();
                 let idx = self.sequence_index(*i, borrowed.len(), "ARRAY")?;
-                Ok(borrowed[idx].clone())
+                Ok(borrowed.get(idx).unwrap_or(Value::None))
             }
             (Value::String(s), Value::Integer(i)) => {
-                let chars: Vec<char> = s.chars().collect();
-                let idx = self.sequence_index(*i, chars.len(), "STRING")?;
-                Ok(Value::String(rc_str(chars[idx].to_string())))
+                let idx = self.sequence_index(*i, s.char_len(), "STRING")?;
+                let c = s.char_at(idx).expect("sequence_index bounds the position");
+                Ok(Value::String(OxStr::from_char(c)))
             }
             (Value::Tuple(t), Value::Integer(i)) => {
                 let idx = self.sequence_index(*i, t.len(), "TUPLE")?;
@@ -4891,7 +4943,7 @@ impl VM {
             (Value::Array(arr), Value::Integer(i)) => {
                 let mut borrowed = arr.borrow_mut();
                 let idx = self.sequence_index(*i, borrowed.len(), "ARRAY")?;
-                borrowed[idx] = value;
+                borrowed.set(idx, value);
                 Ok(())
             }
             (Value::Map(m), _) => {
@@ -4934,27 +4986,18 @@ impl VM {
                 let len = borrowed.len();
                 let s = self.slice_bound(start, 0, len)?;
                 let e = self.slice_bound(end, len, len)?;
-                let sliced: Vec<Value> = if s <= e {
-                    borrowed[s..e].to_vec()
+                let sliced = if s <= e {
+                    borrowed.slice(s, e)
                 } else {
-                    Vec::new()
+                    ArrayStore::new()
                 };
-                Ok(Value::Array(Rc::new(RefCell::new(sliced.into()))))
+                Ok(Value::Array(Rc::new(RefCell::new(sliced))))
             }
             ValueRepr::String(s) => {
-                let len = s.chars().count();
+                let len = s.char_len();
                 let start_idx = self.slice_bound(start, 0, len)?;
                 let end_idx = self.slice_bound(end, len, len)?;
-                if start_idx < end_idx {
-                    let sliced: String = s
-                        .chars()
-                        .skip(start_idx)
-                        .take(end_idx - start_idx)
-                        .collect();
-                    Ok(Value::String(rc_str(sliced)))
-                } else {
-                    Ok(Value::String(rc_str("")))
-                }
+                Ok(Value::String(s.char_slice(start_idx, end_idx)))
             }
             ValueRepr::Tuple(t) => {
                 let len = t.len();
@@ -5065,23 +5108,23 @@ impl VM {
             self.runtime_error(&format!("error in module '{}': {}", path_str, e.message))
         })?;
 
-        let globals_rc = Rc::new(sub_vm.globals);
-        for value in globals_rc.values() {
+        let scope = Rc::new(ModuleScope::from_slots(std::mem::take(&mut sub_vm.globals)));
+        for (_, value) in scope.slots.iter() {
             match value.repr() {
                 ValueRepr::Closure(closure) => {
-                    closure.module_globals.set(Some(Rc::clone(&globals_rc)));
+                    closure.module_globals.set_scope(Some(Rc::clone(&scope)));
                 }
                 ValueRepr::StructDef(def) => {
-                    def.module_globals.set(Some(Rc::clone(&globals_rc)));
+                    def.module_globals.set_scope(Some(Rc::clone(&scope)));
                 }
                 _ => {}
             }
         }
-        let module = Rc::new(ObjModule {
-            name: path_str.to_string(),
-            globals: globals_rc,
-            hidden: module_hidden,
-        });
+        let module = Rc::new(ObjModule::with_scope(
+            path_str.to_string(),
+            scope,
+            module_hidden,
+        ));
 
         self.module_deps.insert(module_path.clone(), deps);
         self.module_cache.insert(module_path, Rc::clone(&module));
@@ -5097,8 +5140,7 @@ impl VM {
     ) -> Result<(), VMError> {
         if selective_names.is_empty() {
             let name = path_str.rsplit('/').next().unwrap_or(path_str).to_string();
-            self.jit.bump_global_version(&name);
-            self.globals.insert(name, Value::Module(Rc::clone(module)));
+            self.globals.put(&name, Value::Module(Rc::clone(module)));
         } else {
             for name in selective_names {
                 if module.hidden.contains(name) {
@@ -5108,8 +5150,7 @@ impl VM {
                     ));
                 }
                 if let Some(val) = module.globals.get(name) {
-                    self.globals.insert(name.clone(), val.clone());
-                    self.jit.bump_global_version(name);
+                    self.globals.put(name, val.clone());
                 }
             }
         }
@@ -5399,7 +5440,7 @@ impl VM {
                     ValueRepr::String(s) => {
                         let elements: Vec<Value> = s
                             .chars()
-                            .map(|c| Value::String(rc_str(c.to_string())))
+                            .map(|c| Value::String(OxStr::from_char(c)))
                             .collect();
                         Ok(Value::Array(Rc::new(RefCell::new(elements.into()))))
                     }
@@ -5462,12 +5503,12 @@ fn lock_rec(value: &Value, seen: &mut HashMap<usize, Value>) -> Value {
             if let Some(done) = seen.get(&key) {
                 return done.clone();
             }
-            let copy = Rc::new(RefCell::new(ValueVec::default()));
+            let copy = Rc::new(RefCell::new(ArrayStore::new()));
             seen.insert(key, Value::Array(Rc::clone(&copy)));
-            let items: Vec<Value> = arr.borrow().iter().map(|v| lock_rec(v, seen)).collect();
+            let items: Vec<Value> = arr.borrow().iter().map(|v| lock_rec(&v, seen)).collect();
             let mut locked = copy.borrow_mut();
-            locked.0 = items;
-            locked.1.set();
+            *locked = ArrayStore::from_values(items);
+            locked.lock();
             drop(locked);
             Value::Array(copy)
         }
@@ -5511,10 +5552,15 @@ fn lock_rec(value: &Value, seen: &mut HashMap<usize, Value>) -> Value {
             if let Some(done) = seen.get(&key) {
                 return done.clone();
             }
+            let layout = Rc::clone(
+                inst.def
+                    .layout
+                    .get()
+                    .expect("an instance's def has a layout"),
+            );
             let copy = Rc::new(ObjStructInstance::new(
-                inst.struct_name.clone(),
                 vec![Value::None; inst.field_slice().len()],
-                Rc::clone(&inst.layout),
+                layout,
                 Rc::clone(&inst.def),
             ));
             seen.insert(key, Value::StructInstance(Rc::clone(&copy)));
@@ -5526,27 +5572,31 @@ fn lock_rec(value: &Value, seen: &mut HashMap<usize, Value>) -> Value {
             Value::StructInstance(copy)
         }
         Value::EnumInstance(e) => {
-            let payload = match &e.payload {
-                VmEnumPayload::Unit(v) => {
-                    VmEnumPayload::Unit(v.as_ref().map(|v| lock_rec(v, seen)))
-                }
-                VmEnumPayload::Tuple(vs) => {
-                    VmEnumPayload::Tuple(vs.iter().map(|v| lock_rec(v, seen)).collect())
-                }
-                VmEnumPayload::Struct(fs) => VmEnumPayload::Struct(
-                    fs.iter()
-                        .map(|(n, v)| (n.clone(), lock_rec(v, seen)))
-                        .collect(),
-                ),
-            };
-            Value::EnumInstance(Rc::new(ObjEnumInstance {
-                enum_name: e.enum_name.clone(),
-                variant_name: e.variant_name.clone(),
-                payload,
-            }))
+            let values = e.values().iter().map(|v| lock_rec(v, seen)).collect();
+            Value::EnumInstance(Rc::new(ObjEnumInstance::new(
+                Rc::clone(&e.def),
+                e.variant_index(),
+                values,
+            )))
         }
         Value::Wrapped(inner) => Value::Wrapped(Rc::new(lock_rec(inner, seen))),
         other => other.clone(),
+    }
+}
+
+/// An `each` loop's iterable, ready for O(1) steps: a string with non-ASCII
+/// characters becomes a tuple of one-character strings; anything else is
+/// returned as it is.
+pub(crate) fn iter_prep(iterable: Value) -> Value {
+    match &iterable {
+        Value::String(s) if !s.is_ascii() => {
+            let chars: Vec<Value> = s
+                .chars()
+                .map(|c| Value::String(OxStr::from_char(c)))
+                .collect();
+            Value::Tuple(Rc::new(chars.into()))
+        }
+        _ => iterable,
     }
 }
 

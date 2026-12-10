@@ -1,6 +1,6 @@
 [package]
 name = "oxigen-core"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -20,6 +20,7 @@ jit = [
 
 [dependencies]
 toml = "1.1.2"
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
 regex = "1"
 chrono = { version = "0.4", default-features = false, features = [
   "clock",
