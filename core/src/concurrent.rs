@@ -90,7 +90,12 @@ fn detach_unlocked(v: &Value, vm: Option<&VM>) -> Result<Sendable, String> {
         ValueRepr::Boolean(b) => Ok(Sendable::Bool(b)),
         ValueRepr::Uint(u) => Ok(Sendable::Uint(u)),
         ValueRepr::String(s) => Ok(Sendable::Str(s.to_string())),
-        ValueRepr::Array(a) => Ok(Sendable::Arr(each(&mut a.borrow().to_vec().iter())?)),
+        ValueRepr::Array(a) => Ok(Sendable::Arr(
+            a.borrow()
+                .iter()
+                .map(|x| detach(&x, vm))
+                .collect::<Result<_, _>>()?,
+        )),
         ValueRepr::Tuple(t) => Ok(Sendable::Tuple(each(&mut t.iter())?)),
         ValueRepr::Map(m) => Ok(Sendable::Map(
             m.borrow()
@@ -227,7 +232,7 @@ fn attach_enum(
         }
     };
     let same_shape = |k: &VmEnumVariantKind| match (k, &kind) {
-        (VmEnumVariantKind::Unit(_), VmEnumVariantKind::Unit(_)) => true,
+        (VmEnumVariantKind::Unit(a), VmEnumVariantKind::Unit(b)) => a == b,
         (VmEnumVariantKind::Tuple(a), VmEnumVariantKind::Tuple(b)) => a.len() == b.len(),
         (VmEnumVariantKind::Struct(a), VmEnumVariantKind::Struct(b)) => a == b,
         _ => false,

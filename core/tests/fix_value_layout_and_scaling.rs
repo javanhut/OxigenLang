@@ -23,10 +23,14 @@ fn run_vm(source: &str, jit_threshold: Option<u32>) -> Result<String, String> {
     let function = Compiler::new()
         .compile(&program)
         .map_err(|errs| format!("{:?}", errs))?;
-    let mut vm = VM::new();
-    if let Some(t) = jit_threshold {
-        vm.jit.set_threshold(t);
-    }
+    let mut vm = match jit_threshold {
+        Some(t) => {
+            let mut vm = VM::new();
+            vm.jit.set_threshold(t);
+            vm
+        }
+        None => VM::new_interpreter(),
+    };
     vm.run(function)
         .map(|v| format!("{}", v))
         .map_err(|e| e.message)
@@ -81,6 +85,30 @@ fn enum_fields_names_and_values_read_through_the_def() {
         &src,
         "[Shape.Circle(3), 3, 3, Shape.Dot, Dot, 9, True, False]",
     );
+}
+
+#[test]
+fn same_named_enums_compare_by_discriminant_and_payload_shape() {
+    let src = r#"
+fun f() {
+    enum E {
+        A: 1
+        T(x <int>)
+        S { x <int> }
+    }
+    a := E.A
+    t := E.T(1)
+    s := E.S { x: 1 }
+    enum E {
+        A: 2
+        T { x <int> }
+        S { y <int> }
+    }
+    [a == E.A, t == E.T { x: 1 }, s == E.S { y: 1 }, a == a, E.A == E.A]
+}
+f()
+"#;
+    assert_parity(src, "[False, False, False, True, True]");
 }
 
 #[test]

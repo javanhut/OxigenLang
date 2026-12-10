@@ -1891,10 +1891,24 @@ impl PartialEq for Value {
             (Value::Vector(a), Value::Vector(b)) => a == b,
             (Value::EnumDef(a), Value::EnumDef(b)) => a.name == b.name,
             (Value::EnumInstance(a), Value::EnumInstance(b)) => {
+                if Rc::ptr_eq(&a.def, &b.def) {
+                    return a.variant_index() == b.variant_index()
+                        && compare_nested(Rc::as_ptr(a) as usize, Rc::as_ptr(b) as usize, || {
+                            a.values() == b.values()
+                        });
+                }
                 a.enum_name() == b.enum_name()
                     && a.variant_name() == b.variant_name()
                     && compare_nested(Rc::as_ptr(a) as usize, Rc::as_ptr(b) as usize, || {
-                        a.values() == b.values()
+                        match (a.payload(), b.payload()) {
+                            (VmEnumPayload::Unit(x), VmEnumPayload::Unit(y)) => x == y,
+                            (VmEnumPayload::Tuple(x), VmEnumPayload::Tuple(y)) => x == y,
+                            (
+                                VmEnumPayload::Struct(x_names, x_values),
+                                VmEnumPayload::Struct(y_names, y_values),
+                            ) => x_names == y_names && x_values == y_values,
+                            _ => false,
+                        }
                     })
             }
             _ => false,
