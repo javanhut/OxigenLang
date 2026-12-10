@@ -7,6 +7,7 @@ pub(crate) mod globals;
 pub mod intern;
 pub mod limits;
 pub mod oxstr;
+pub mod trace;
 pub mod value;
 pub mod vector;
 
@@ -395,6 +396,8 @@ pub struct VM {
     /// Every module this VM's own code imported (cache hits included); a
     /// module's `module_deps` entry is built from its sub-VM's set.
     imported_here: std::collections::HashSet<PathBuf>,
+    /// Set by `set_trace`; `None` runs untraced.
+    trace: Option<Box<trace::Tracer>>,
 }
 
 /// A recoverable-error landing pad installed by `PushHandler`. Records the
@@ -481,6 +484,7 @@ impl VM {
             capabilities: None,
             module_deps: HashMap::new(),
             imported_here: std::collections::HashSet::new(),
+            trace: None,
         };
         vm.limits_armed = vm.interrupt.0.armed_ptr();
         vm.jit.set_limits_armed(vm.limits_armed as usize);
@@ -649,6 +653,102 @@ impl VM {
     pub fn set_loop_budget(&mut self, budget: Option<u64>) {
         self.interrupt.0.set_budget(budget.is_some());
         self.loop_countdown = budget.map_or(0, |n| i64::try_from(n).unwrap_or(i64::MAX));
+    }
+
+    /// Report a [`trace::TraceEvent`] to `sink` immediately before each
+    /// statement of the entry script runs, until `clear_trace` or until
+    /// `options.max_events` steps (then one `Truncated`, and the program runs on
+    /// untraced). Program output and errors are unaffected.
+    ///
+    /// Tracing needs the interpreter, so this turns this VM's JIT off for good;
+    /// functions it already compiled keep running natively and report no steps.
+    /// Trace on a fresh VM (`VM::new_interpreter()`). Tasks spawned with
+    /// `diverge` and the top level of imported modules are not traced.
+    pub fn set_trace(
+        &mut self,
+        options: trace::TraceOptions,
+        sink: impl FnMut(trace::TraceEvent) + 'static,
+    ) {
+        self.jit.disable();
+        self.trace = Some(Box::new(trace::Tracer {
+            options,
+            sink: Box::new(sink),
+            emitted: 0,
+            next_frame_id: 0,
+            frame_ids: Vec::new(),
+        }));
+    }
+
+    /// Stop tracing. The JIT stays off.
+    pub fn clear_trace(&mut self) {
+        self.trace = None;
+    }
+
+    /// Runs before every instruction of a traced run. Keeps the tracer's frame
+    /// ids in step with `frames`, and emits a step if the active frame is about
+    /// to run the first instruction of a statement of the entry script.
+    #[inline(never)]
+    fn trace_step(&mut self, frame_idx: usize) {
+        let Some(tracer) = self.trace.as_deref_mut() else {
+            return;
+        };
+        // One instruction pushes or pops at most one frame, and this runs before
+        // each, so a length change is exactly the frames that came or went. (A
+        // frame popped back into a builtin is dropped by `execute_until_traced`.)
+        tracer.frame_ids.resize(self.frames.len(), 0);
+        let frame = &self.frames[frame_idx];
+        let function = &frame.closure.function;
+        // Imported modules' code is library code, not the learner's program.
+        if function.origin.borrow().is_some() {
+            return;
+        }
+        let Ok(i) = function.stmts.binary_search_by_key(&frame.ip, |s| s.ip) else {
+            return;
+        };
+        if tracer.emitted >= tracer.options.max_events {
+            let max_events = tracer.options.max_events;
+            (tracer.sink)(trace::TraceEvent::Truncated { max_events });
+            self.trace = None;
+            return;
+        }
+        tracer.emitted += 1;
+        if tracer.frame_ids[frame_idx] == 0 {
+            tracer.next_frame_id += 1;
+            tracer.frame_ids[frame_idx] = tracer.next_frame_id;
+        }
+        let frame_id = tracer.frame_ids[frame_idx];
+        let stmt = &function.stmts[i];
+        let mut snap = trace::Snapshot::new(&tracer.options);
+        let mut locals = Vec::with_capacity(stmt.vars.len());
+        for (name, slot) in stmt.vars.iter() {
+            let value = match slot {
+                Some(slot) => self.stack.get(frame.slot_offset + *slot as usize),
+                // Functions and type names are declarations, not program state.
+                None => self.globals.get(name).filter(|v| {
+                    !matches!(
+                        v,
+                        Value::Closure(_)
+                            | Value::Builtin(_)
+                            | Value::Native(_)
+                            | Value::StructDef(_)
+                            | Value::EnumDef(_)
+                            | Value::Module(_)
+                    )
+                }),
+            };
+            if let Some(value) = value {
+                locals.push((name.to_string(), snap.value(value)));
+            }
+        }
+        let step = trace::TraceStep {
+            line: stmt.line,
+            column: stmt.column,
+            function: function.name.clone(),
+            frame_id,
+            depth: frame_idx,
+            locals,
+        };
+        (tracer.sink)(trace::TraceEvent::Step(step));
     }
 
     /// Make `f` callable from scripts as `name`. Unlike a builtin it is a
@@ -2443,9 +2543,30 @@ impl VM {
         if self.frames.len() <= stop_depth {
             return Ok(());
         }
+        if self.trace.is_some() {
+            return self.execute_until_traced(stop_depth);
+        }
+        self.execute_loop::<false>(stop_depth)
+    }
+
+    /// `execute_until` with a trace set: a separate copy of the interpreter
+    /// loop, so the untraced one carries no tracing code at all.
+    #[cold]
+    #[inline(never)]
+    fn execute_until_traced(&mut self, stop_depth: usize) -> Result<(), VMError> {
+        let result = self.execute_loop::<true>(stop_depth);
+        // Frames above `stop_depth` are gone; a later call at the same depth is a new frame.
+        if let Some(tracer) = self.trace.as_deref_mut() {
+            tracer.frame_ids.truncate(self.frames.len());
+        }
+        result
+    }
+
+    #[inline(always)]
+    fn execute_loop<const TRACE: bool>(&mut self, stop_depth: usize) -> Result<(), VMError> {
         let prev_jit_exec = self.jit_executing.replace(false);
         let result = loop {
-            match self.execute_until_inner(stop_depth) {
+            match self.execute_until_inner::<TRACE>(stop_depth) {
                 Ok(()) => break Ok(()),
                 Err(e) => match self.recover_to_handler(stop_depth, e) {
                     Ok(()) => continue,
@@ -2486,7 +2607,7 @@ impl VM {
     }
 
     #[inline(always)]
-    fn execute_until_inner(&mut self, stop_depth: usize) -> Result<(), VMError> {
+    fn execute_until_inner<const TRACE: bool>(&mut self, stop_depth: usize) -> Result<(), VMError> {
         macro_rules! int_fast_binop {
             ($l:ident, $r:ident, $guard:expr, $fast:expr, $slow:ident) => {{
                 let n = self.stack.len();
@@ -2508,6 +2629,10 @@ impl VM {
         }
         loop {
             let frame_idx = self.frames.len() - 1;
+
+            if TRACE {
+                self.trace_step(frame_idx);
+            }
 
             let instruction = self.frames[frame_idx].read_byte();
             let op = match OpCode::from_byte(instruction) {

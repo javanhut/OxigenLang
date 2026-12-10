@@ -663,6 +663,8 @@ pub struct Function {
     pub locals: Vec<LocalInfo>,
     /// `(ip, slot)` for every local declaration: `ip` is the code length when the compiler bound the name, so the initializer (if any) is the instruction ending there. A slot can appear several times.
     pub local_decls: Vec<(usize, u16)>,
+    /// Where each statement starts and the names it sees, sorted by `ip`. Only tracing reads it.
+    pub stmts: Vec<crate::vm::trace::StmtInfo>,
     /// Whether the compiler emitted at least one backward-loop opcode for this function.
     pub has_loop: bool,
     /// Unique in the process: the compilation unit in the high 32 bits, compile order in the low 32.
@@ -723,6 +725,7 @@ impl Function {
             params: Vec::new(),
             locals: Vec::new(),
             local_decls: Vec::new(),
+            stmts: Vec::new(),
             has_loop: false,
             id: 0,
             origin: RefCell::new(None),

@@ -342,6 +342,8 @@ pub struct Compiler {
     fn_counter: u64,
     /// What `Compiler::check` collects on top of compiling; `None` for an ordinary compile.
     lint: Option<Box<Lint>>,
+    /// Top-level globals the script defined so far, in order, for the statement table tracing reads.
+    script_globals: Vec<std::rc::Rc<str>>,
 }
 
 /// Names a program reads and defines as globals, and warnings about code that
@@ -411,6 +413,7 @@ impl Compiler {
             typed_globals: std::collections::HashSet::new(),
             fn_counter: (unit as u64) << 32,
             lint: None,
+            script_globals: Vec::new(),
         };
         compiler.frames.push(CompilerFrame::new(None, 0));
         compiler
@@ -471,7 +474,9 @@ impl Compiler {
                 if is_last {
                     match stmt {
                         Statement::Expr(expr) => {
+                            let mark = self.mark_statement(stmt);
                             self.compile_expression(expr);
+                            self.unmark_if_empty(mark);
                             self.emit_op(OpCode::Return, 0);
                         }
                         Statement::Let {
@@ -629,6 +634,19 @@ impl Compiler {
             && let Some(lint) = &mut self.lint
         {
             lint.defs.insert(name.to_string());
+        }
+        if matches!(op, OpCode::DefineGlobal | OpCode::DefineGlobalTyped)
+            && self.frames.len() == 1
+            && let Some(Value::String(name)) = self
+                .current_frame()
+                .function
+                .chunk
+                .constants
+                .get(operand as usize)
+            && !self.script_globals.iter().any(|g| **g == **name)
+        {
+            let name: std::rc::Rc<str> = name.as_str().into();
+            self.script_globals.push(name);
         }
         if op == OpCode::SetLocal {
             let offset = self.current_chunk().len();
@@ -1387,6 +1405,20 @@ impl Compiler {
         }
     }
 
+    /// Column of an expression's first token. `expr_column` gives the operator's
+    /// (`a + b` → `+`), which is where an error points but not where the code starts.
+    fn expr_start_column(expr: &Expression) -> u32 {
+        match expr {
+            Expression::Infix { left, .. }
+            | Expression::Postfix { left, .. }
+            | Expression::Index { left, .. }
+            | Expression::DotAccess { left, .. }
+            | Expression::Slice { left, .. } => Self::expr_start_column(left),
+            Expression::Call { function, .. } => Self::expr_start_column(function),
+            other => Self::expr_column(other),
+        }
+    }
+
     fn stmt_column(stmt: &Statement) -> u32 {
         match stmt {
             Statement::Let { name, .. } => name.token.span.column() as u32,
@@ -1421,8 +1453,65 @@ impl Compiler {
         let line = Self::stmt_line(stmt);
         let col = Self::stmt_column(stmt);
         self.loc_column_stack.push(col);
+        let mark = self.mark_statement(stmt);
         self.compile_statement_inner(stmt, line);
+        self.unmark_if_empty(mark);
         self.loc_column_stack.pop();
+    }
+
+    /// Record where `stmt`'s code starts and the names visible there, for tracing.
+    /// A statement starting where an enclosing one does is left to the enclosing one.
+    /// Returns the start to pass to `unmark_if_empty`, or `None` if nothing was recorded.
+    fn mark_statement(&mut self, stmt: &Statement) -> Option<usize> {
+        let ip = self.current_frame().function.chunk.len();
+        let stmts = &self.current_frame().function.stmts;
+        if stmts.last().is_some_and(|s| s.ip == ip) {
+            return None;
+        }
+        let mut vars: Vec<(std::rc::Rc<str>, Option<u16>)> = Vec::new();
+        if self.frames.len() == 1 {
+            vars.extend(self.script_globals.iter().map(|g| (g.clone(), None)));
+        }
+        for (slot, local) in self.current_frame().locals.iter().enumerate() {
+            // Slot 0 (the callee) and compiler-made locals have no user-visible name.
+            if local.name.is_empty() || local.name.contains('\0') {
+                continue;
+            }
+            vars.retain(|(n, _)| **n != *local.name);
+            vars.push((local.name.as_str().into(), Some(slot as u16)));
+        }
+        // Consecutive statements usually see the same names: share the list.
+        let vars = match stmts.last() {
+            Some(prev) if *prev.vars == *vars => prev.vars.clone(),
+            _ => vars.into(),
+        };
+        let info = crate::vm::trace::StmtInfo {
+            ip,
+            line: Self::stmt_line(stmt),
+            column: match stmt {
+                Statement::Expr(expr)
+                | Statement::IndexAssign { object: expr, .. }
+                | Statement::DotAssign { object: expr, .. }
+                | Statement::CompoundAssign { target: expr, .. } => Self::expr_start_column(expr),
+                _ => Self::stmt_column(stmt),
+            },
+            vars,
+        };
+        self.current_frame_mut().function.stmts.push(info);
+        Some(ip)
+    }
+
+    /// Drop the entry `mark_statement` recorded if the statement emitted no code,
+    /// so it does not claim the next statement's start.
+    fn unmark_if_empty(&mut self, mark: Option<usize>) {
+        if let Some(ip) = mark
+            && self.current_frame().function.chunk.len() == ip
+        {
+            let stmts = &mut self.current_frame_mut().function.stmts;
+            if stmts.last().is_some_and(|s| s.ip == ip) {
+                stmts.pop();
+            }
+        }
     }
 
     fn compile_statement_inner(&mut self, stmt: &Statement, line: u32) {
@@ -3266,6 +3355,17 @@ impl Compiler {
     /// compile error if a bare `skip`/`stop` is in a value-producing position and
     /// `consumed` is true.
     fn compile_last_statement_as_value(&mut self, stmt: &Statement, line: u32, consumed: bool) {
+        let mark = self.mark_statement(stmt);
+        self.compile_last_statement_as_value_inner(stmt, line, consumed);
+        self.unmark_if_empty(mark);
+    }
+
+    fn compile_last_statement_as_value_inner(
+        &mut self,
+        stmt: &Statement,
+        line: u32,
+        consumed: bool,
+    ) {
         match stmt {
             Statement::Skip { token } | Statement::Stop { token } if consumed => {
                 let is_skip = matches!(stmt, Statement::Skip { .. });

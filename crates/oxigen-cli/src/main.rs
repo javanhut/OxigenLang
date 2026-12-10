@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 
 mod doc;
@@ -18,6 +18,7 @@ use oxigen_core::formatter::Formatter;
 use oxigen_core::lexer::Lexer;
 use oxigen_core::parser::Parser;
 use oxigen_core::vm::VM;
+use oxigen_core::vm::trace::{TraceEvent, TraceOptions};
 
 fn read_source(file_path: &str) -> String {
     match fs::read_to_string(file_path) {
@@ -63,7 +64,7 @@ enum JitMode {
     Disabled,
 }
 
-fn run_file_vm(file_path: &str, script_args: &[String], jit_mode: JitMode) {
+fn run_file_vm(file_path: &str, script_args: &[String], jit_mode: JitMode, trace: bool) {
     let contents = read_source(file_path);
     let file_path_buf = PathBuf::from(file_path)
         .canonicalize()
@@ -98,7 +99,24 @@ fn run_file_vm(file_path: &str, script_args: &[String], jit_mode: JitMode) {
                 }
             };
 
-            let mut vm = VM::new();
+            // Only the interpreter can trace; an untraced run is untouched.
+            let mut vm = if trace {
+                VM::new_interpreter()
+            } else {
+                VM::new()
+            };
+            // The first failed trace write, reported once the program has finished.
+            let trace_error = std::rc::Rc::new(std::cell::RefCell::new(None));
+            if trace {
+                let failed = std::rc::Rc::clone(&trace_error);
+                vm.set_trace(TraceOptions::default(), move |event| {
+                    if failed.borrow().is_none()
+                        && let Err(err) = print_trace_event(&event)
+                    {
+                        *failed.borrow_mut() = Some(err);
+                    }
+                });
+            }
             match jit_mode {
                 JitMode::Eager => {
                     vm.jit.set_threshold(1);
@@ -126,10 +144,45 @@ fn run_file_vm(file_path: &str, script_args: &[String], jit_mode: JitMode) {
                 }
             }
 
+            if let Some(err) = trace_error.take() {
+                eprintln!("error: the trace could not be written: {err}");
+                std::process::exit(1);
+            }
+
             oxigen_core::concurrent::drain();
         }
     };
     on_big_stack(run);
+}
+
+/// `--trace`: one line per step on stderr, so it never mixes into the
+/// program's stdout. Indented by call depth.
+fn print_trace_event(event: &TraceEvent) -> std::io::Result<()> {
+    let mut err = std::io::stderr().lock();
+    match event {
+        TraceEvent::Step(step) => {
+            let locals: Vec<String> = step
+                .locals
+                .iter()
+                .map(|(name, value)| format!("{name} = {value}"))
+                .collect();
+            writeln!(
+                err,
+                "[trace] {:indent$}line {:<4} {} #{}{}{}",
+                "",
+                step.line,
+                step.function.as_deref().unwrap_or("<script>"),
+                step.frame_id,
+                if locals.is_empty() { "" } else { "  " },
+                locals.join(", "),
+                indent = step.depth * 2,
+            )
+        }
+        TraceEvent::Truncated { max_events } => writeln!(
+            err,
+            "[trace] stopped after {max_events} steps; the program keeps running"
+        ),
+    }
 }
 
 const C_GREEN: &str = "\x1b[32m";
@@ -556,6 +609,7 @@ fn print_usage() {
     println!("Options (must come BEFORE the file; anything after it goes to the script):");
     println!("  --jit          Compile eagerly instead of tiering up");
     println!("  --no-jit       Interpreter only");
+    println!("  --trace        Print each statement's line and variables to stderr before it runs");
     println!("  --version/-v   Print version");
     println!("  --help/-h      Print this help");
     println!();
@@ -608,16 +662,24 @@ fn main() {
 
     let mut no_jit = false;
     let mut want_eager = false;
+    let mut trace = false;
     let mut cursor = 1;
     while let Some(arg) = args.get(cursor) {
         match arg.as_str() {
             "--no-jit" => no_jit = true,
             "--jit" => want_eager = true,
+            "--trace" => trace = true,
             _ => break,
         }
         cursor += 1;
     }
 
+    if trace && want_eager {
+        usage_error(
+            "--trace runs the interpreter, so it cannot be combined with --jit",
+            None,
+        );
+    }
     let eager_jit =
         !no_jit && (want_eager || env::var("OXIGEN_JIT").map(|v| v != "0").unwrap_or(false));
     let jit_mode = if no_jit {
@@ -692,11 +754,13 @@ fn main() {
             if p.is_dir() {
                 usage_error(&format!("`{path}` is a directory, not a script"), None);
             }
-            run_file_vm(path, tail, jit_mode);
+            run_file_vm(path, tail, jit_mode, trace);
         }
         Some(option) if option.starts_with('-') => usage_error(
             &format!("unknown option `{option}`"),
-            Some("options are --jit, --no-jit, --version and --help, and come before the file"),
+            Some(
+                "options are --jit, --no-jit, --trace, --version and --help, and come before the file",
+            ),
         ),
         Some(other) => reject_leading_arg(other),
     }

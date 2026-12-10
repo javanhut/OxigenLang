@@ -139,6 +139,7 @@ The REPL maintains state across lines — variables, functions, structs, and pat
 | `oxigen file.oxi [args...]` | Execute a script (bytecode VM) |
 | `oxigen --jit file.oxi` | Tier up to the baseline JIT on first call instead of after ~50 calls. `OXIGEN_JIT=1` is an equivalent env toggle. Ignored by an interpreter-only (`--no-default-features`) build. |
 | `oxigen --no-jit file.oxi` | Force the pure interpreter even in a JIT-enabled build. |
+| `oxigen --trace file.oxi` | Before each statement runs, print its line, the function, a frame number per call and the variables it can see, to stderr (indented by call depth). The program's own output is unchanged. Runs the interpreter; cannot be combined with `--jit`. See [tracing](embedding.md#tracing) |
 | `oxigen` | Start the interactive REPL |
 | `oxigen fmt file.oxi [...]` | Format one or more `.oxi` files in-place |
 | `oxigen check file.oxi` | Report problems without running the file: syntax and compile errors, names nothing defines, and suspicious logic such as `x == "a" or "b"`. Exits 1 on an error. Prints text at a terminal, JSON otherwise or with `--json` (for editors) |

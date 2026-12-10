@@ -508,3 +508,78 @@ fn compile_errors_render_like_parse_errors() {
         "old format survived:\n{err}"
     );
 }
+
+#[test]
+fn trace_goes_to_stderr_and_leaves_stdout_alone() {
+    let dir = temp_dir("trace");
+    let script = write_script(
+        &dir,
+        "fact.oxi",
+        "fun fact(n) {\n    option {\n        n < 2 -> {\n            1\n        }\n        {\n            n * fact(n - 1)\n        }\n    }\n}\nprintln(fact(3))\n",
+    );
+    let plain = run_oxigen(&script, &[]);
+    let traced = Command::new(oxigen_bin())
+        .current_dir(workspace_root())
+        .arg("--trace")
+        .arg(&script)
+        .output()
+        .unwrap();
+
+    assert!(traced.status.success(), "{}", stderr(&traced));
+    assert_eq!(stdout(&traced), stdout(&plain));
+    assert_eq!(stdout(&traced), "6\n");
+    let trace = stderr(&traced);
+    // One frame per recursive call, indented by depth.
+    assert!(trace.contains("[trace] line 11   <script> #1"), "{trace}");
+    assert!(
+        trace.contains("[trace]   line 2    fact #2  n = 3"),
+        "{trace}"
+    );
+    assert!(
+        trace.contains("[trace]     line 2    fact #3  n = 2"),
+        "{trace}"
+    );
+    assert!(
+        trace.contains("[trace]       line 2    fact #4  n = 1"),
+        "{trace}"
+    );
+    assert!(
+        trace.contains("[trace]     line 7    fact #3  n = 2"),
+        "{trace}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_trace_that_cannot_be_written_fails_the_run_after_the_program_finishes() {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let dir = temp_dir("trace-broken-pipe");
+    // Far more trace output than a pipe buffers, so writes hit the closed pipe.
+    let script = write_script(
+        &dir,
+        "loop.oxi",
+        "total := 0\neach i in range(5000) {\n    total = total + i\n}\nprintln(total)\n",
+    );
+    let mut child = Command::new(oxigen_bin())
+        .current_dir(workspace_root())
+        .arg("--trace")
+        .arg(&script)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take());
+    let mut out = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
+    let status = child.wait().unwrap();
+
+    assert_eq!(out, "12497500\n", "the program still runs to the end");
+    assert_eq!(status.code(), Some(1), "a lost trace is not a success");
+}

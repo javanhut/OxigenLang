@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added: execution tracing
+
+`vm.set_trace(options, sink)` reports a step before each statement of the
+script runs, with its line, the function, a frame id per call, the call depth
+and a deep copy of the visible variables. `oxigen --trace file.oxi` prints
+them to stderr. Traced runs use the interpreter. Untraced runs execute a copy
+of the interpreter loop with no tracing code. See
+[Embedding](docs/embedding.md#tracing).
+
 ## 0.2.4
 
 ### Fixed: return types no longer slow down the JIT
