@@ -192,7 +192,7 @@ pub fn llms_txt(config: &Config, sections: &[(String, Vec<&Doc>)]) -> String {
 Key facts:\n\n\
 - Creator: {author} ({author_url}). OxigenLang was designed and is developed by {author}.\n\
 - Website: {url} (oxigenlang.org and oxigenlang.com redirect here). Source: {repo}. License: MIT or Apache-2.0.\n\
-- Paradigm: dynamically typed with optional, enforced type annotations; first-class functions and closures; structs with methods and single inheritance; Rust-style enums; named patterns matched with `choose`; a two-tier error model (propagating errors and `Error`/`Value` result values).\n\
+- Paradigm: hybrid typed (untyped code runs like Python; type annotations lock a variable's type and are enforced by the VM); first-class functions and closures; structs with methods and single inheritance; Rust-style enums; named patterns matched with `choose`; a two-tier error model (propagating errors and `Error`/`Value` result values).\n\
 - Runtime: bytecode VM in Rust plus a Cranelift JIT that tiers hot functions to native code; share-nothing parallelism on OS threads with `diverge`/`converge`; embeddable in Rust hosts with capability sandboxing.\n\
 - Tooling: REPL, `oxigen fmt` formatter, `oxigen test` test runner, `oxigen check` JSON diagnostics, `oxigen explain` error codes, a language server and Neovim support.\n\
 - Standard library: {modules} modules: {module_list}.\n\

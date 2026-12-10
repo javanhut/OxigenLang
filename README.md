@@ -14,7 +14,7 @@ OxigenLang is a modern, lightweight programming language implemented in Rust. It
 - **Conditional Expressions**: Multi-arm `option` blocks, ternary shorthand, `unless` inverse conditionals, `unless ... then ...` fallback expressions, `when`/`unless` postfix guards, and short-circuit `and`/`or` logical operators.
 - **Pattern Matching**: Define reusable patterns with the `pattern` keyword and match against them with `choose`.
 - **Enums**: Rust-style enumerations with unit, tuple, and struct variants, explicit or auto-assigned discriminants, and field access by name or index.
-- **Rich Type System**: Dynamic typing by default with optional type annotations for locking types and controlling mutability. Four declaration forms give precise control over value and type mutability, and parameter type annotations are enforced by the bytecode VM.
+- **Hybrid Type System**: Write untyped, Python-style code, or add type annotations and get static-style rules: a variable's type is locked, enforced by the bytecode VM, and changes only through explicit redeclaration. Four declaration forms give precise control over value and type mutability.
 - **Data Types**: Integers, Floats, Strings (with escape sequences, interpolation, and triple-quoted multi-line literals), Characters, Booleans, Arrays, Bytes, Uints, Tuples, Maps, Sets, and `None`.
 - **Structs**: Composite data types with typed fields, single-inheritance, methods via `includes` blocks, `self` access, hidden fields, and dot-chaining.
 - **First-Class Functions**: Named and anonymous functions, closures, typed parameters, default values, optional parameters, and implicit/explicit returns.

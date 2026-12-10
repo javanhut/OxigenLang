@@ -9,7 +9,7 @@ class = "page-home"
   <div class="wrap hero-grid">
     <div class="hero-copy">
       <h1>The Oxigen programming language</h1>
-      <p>Oxigen is a general-purpose language with readable syntax, structs and enums, pattern matching and optional type annotations that are checked when the program runs. Programs compile to bytecode, and a Cranelift JIT compiles the functions called most often to machine code.</p>
+      <p>Oxigen is a general-purpose language with readable syntax, structs and enums, pattern matching and hybrid typing: leave code untyped, or add type annotations that the VM enforces when the program runs. Programs compile to bytecode, and a Cranelift JIT compiles the functions called most often to machine code.</p>
       <p class="byline">Created by <a href="/about/" rel="author">{{author}}</a>. Open source under MIT or Apache-2.0.</p>
       <div class="actions">
         <a class="btn btn-solid" href="/docs/getting-started/">Get started</a>
@@ -75,7 +75,7 @@ class = "page-home"
     <div class="features">
       <div><h3>Bytecode VM and JIT</h3><p>Programs compile to bytecode. A function called about 50 times is compiled to machine code by a Cranelift JIT, without any annotation.</p><a href="/docs/jit-architecture/">How the JIT works</a></div>
       <div><h3>Named patterns</h3><p>Write a condition once with <code>pattern</code>, then branch on it with <code>choose</code>. A long chain of <code>if</code> becomes a readable list.</p><a href="/docs/pattern-matching/">Pattern matching</a></div>
-      <div><h3>Optional types</h3><p>Leave a variable untyped, or declare it <code>&lt;int&gt;</code> and it stays an int. Parameter types are checked on every call.</p><a href="/docs/type-system/">Type system</a></div>
+      <div><h3>Hybrid types</h3><p>Leave a variable untyped, or declare it <code>&lt;int&gt;</code> and it stays an int. Parameter types are checked on every call.</p><a href="/docs/type-system/">Type system</a></div>
       <div><h3>Errors as values</h3><p>An error stops the program unless it is caught. With <code>&lt;Error&gt;</code> it becomes a value you can pass around and inspect later.</p><a href="/docs/angle-forms/">Error handling</a></div>
       <div><h3>Structs and enums</h3><p>Structs with typed fields, methods and single inheritance. Enums with plain, tuple and struct variants.</p><a href="/docs/structs/">Structs</a></div>
       <div><h3>Concurrency without shared memory</h3><p><code>diverge</code> runs work on another thread and <code>converge</code> collects the result. Tasks exchange values, not memory, so there are no locks.</p><a href="/docs/concurrency/">Concurrency</a></div>

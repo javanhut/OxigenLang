@@ -162,6 +162,7 @@ pub(super) fn emit_index(
     builder.switch_to_block(done);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_each(
     builder: &mut FunctionBuilder<'_>,
     vm: Value,
