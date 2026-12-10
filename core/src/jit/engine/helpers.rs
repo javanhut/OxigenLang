@@ -46,6 +46,8 @@ pub(super) struct HelperIds {
     pub check_param_types: FuncId,
     pub loop_stop: FuncId,
 
+    pub str_int: FuncId,
+    pub concat_strings: FuncId,
     pub add: FuncId,
     pub sub: FuncId,
     pub mul: FuncId,
@@ -143,6 +145,8 @@ pub(super) struct HelperRefs {
     pub check_recursion_depth: FuncRef,
     pub check_param_types: FuncRef,
     pub loop_stop: FuncRef,
+    pub str_int: FuncRef,
+    pub concat_strings: FuncRef,
     pub add: FuncRef,
     pub sub: FuncRef,
     pub mul: FuncRef,
@@ -260,6 +264,8 @@ pub(super) fn register_helpers(builder: &mut JITBuilder) {
     );
     reg!("jit_check_param_types", runtime::jit_check_param_types);
     reg!("jit_loop_stop", runtime::jit_loop_stop);
+    reg!("jit_str_int", runtime::jit_str_int);
+    reg!("jit_concat_strings", runtime::jit_concat_strings);
     reg!("jit_op_add", runtime::jit_op_add);
     reg!("jit_op_sub", runtime::jit_op_sub);
     reg!("jit_op_mul", runtime::jit_op_mul);
@@ -332,6 +338,11 @@ pub(super) fn declare_helpers(module: &mut JITModule) -> HelperIds {
     let mut sig_vm_u32 = module.make_signature();
     sig_vm_u32.params.push(AbiParam::new(ptr_ty));
     sig_vm_u32.params.push(AbiParam::new(types::I32));
+
+    let mut sig_slot_slot = module.make_signature();
+    sig_slot_slot
+        .params
+        .extend([AbiParam::new(ptr_ty), AbiParam::new(ptr_ty)]);
 
     let mut sig_vm_i64 = module.make_signature();
     sig_vm_i64.params.push(AbiParam::new(ptr_ty));
@@ -532,6 +543,8 @@ pub(super) fn declare_helpers(module: &mut JITModule) -> HelperIds {
         check_recursion_depth: decl(module, "jit_check_recursion_depth", &sig_vm_to_u32),
         check_param_types: decl(module, "jit_check_param_types", &sig_vm_to_u32),
         loop_stop: decl(module, "jit_loop_stop", &sig_vm_to_u32),
+        str_int: decl(module, "jit_str_int", &sig_vm_i64),
+        concat_strings: decl(module, "jit_concat_strings", &sig_slot_slot),
         add: decl(module, "jit_op_add", &sig_vm_to_u32),
         sub: decl(module, "jit_op_sub", &sig_vm_to_u32),
         mul: decl(module, "jit_op_mul", &sig_vm_to_u32),
@@ -619,6 +632,8 @@ pub(super) fn declare_helper_refs(
         check_recursion_depth: r(ids.check_recursion_depth),
         check_param_types: r(ids.check_param_types),
         loop_stop: r(ids.loop_stop),
+        str_int: r(ids.str_int),
+        concat_strings: r(ids.concat_strings),
         add: r(ids.add),
         sub: r(ids.sub),
         mul: r(ids.mul),

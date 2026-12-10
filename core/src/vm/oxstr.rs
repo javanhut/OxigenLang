@@ -2,7 +2,7 @@
 //! `Value::Error`.
 //!
 //! One allocation holds a header (strong count, then byte length and an
-//! ASCII flag) followed by the UTF-8 bytes. The flag makes character length
+//! ASCII flag, then a cached collection hash) followed by the UTF-8 bytes. The flag makes character length
 //! and character indexing O(1) for ASCII text. The handle is a single pointer to that allocation, and the
 //! strong count sits at offset 0 of it, where `Rc` keeps its count; JIT code
 //! that bumps the count of any heap `Value` in place relies on both.
@@ -21,6 +21,7 @@ struct Header {
     strong: Cell<usize>,
     /// Byte length, with `ASCII_BIT` set when every byte is ASCII.
     meta: usize,
+    collection_hash: Cell<u64>,
 }
 
 const ASCII_BIT: usize = 1 << (usize::BITS - 1);
@@ -46,29 +47,99 @@ impl OxStr {
     pub(crate) const ASCII_FLAG: u64 = ASCII_BIT as u64;
 
     fn layout(len: usize) -> Layout {
-        Layout::from_size_align(DATA_OFFSET + len, std::mem::align_of::<Header>())
+        let size = DATA_OFFSET
+            .checked_add(len)
+            .expect("string length overflows the address space");
+        Layout::from_size_align(size, std::mem::align_of::<Header>())
             .expect("string length overflows the address space")
     }
 
-    /// A new string holding a copy of `s`.
-    pub fn new(s: &str) -> Self {
-        let layout = Self::layout(s.len());
+    /// Allocates a header and space for `len` bytes. The caller must fill
+    /// those bytes with UTF-8 before exposing the string.
+    fn allocate(len: usize, ascii: bool) -> Self {
+        let layout = Self::layout(len);
         unsafe {
             let raw = alloc(layout).cast::<Header>();
             let Some(ptr) = NonNull::new(raw) else {
                 handle_alloc_error(layout)
             };
-            let ascii = if s.is_ascii() { ASCII_BIT } else { 0 };
             raw.write(Header {
                 strong: Cell::new(1),
-                meta: s.len() | ascii,
+                collection_hash: Cell::new(0),
+                meta: len | if ascii { ASCII_BIT } else { 0 },
             });
-            std::ptr::copy_nonoverlapping(s.as_ptr(), raw.cast::<u8>().add(DATA_OFFSET), s.len());
             OxStr {
                 ptr,
                 _owns: PhantomData,
             }
         }
+    }
+
+    fn data_ptr(&self) -> *mut u8 {
+        unsafe { self.ptr.as_ptr().cast::<u8>().add(DATA_OFFSET) }
+    }
+
+    /// A new string holding a copy of `s`.
+    pub fn new(s: &str) -> Self {
+        let text = Self::allocate(s.len(), s.is_ascii());
+        unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), text.data_ptr(), s.len()) };
+        text
+    }
+
+    pub(crate) fn concat(&self, rhs: &Self) -> Self {
+        if self.is_empty() {
+            return rhs.clone();
+        }
+        if rhs.is_empty() {
+            return self.clone();
+        }
+        let left_len = self.byte_len();
+        let right_len = rhs.byte_len();
+        let text = Self::allocate(left_len + right_len, self.is_ascii() && rhs.is_ascii());
+        unsafe {
+            let dst = text.data_ptr();
+            std::ptr::copy_nonoverlapping(self.data_ptr(), dst, left_len);
+            std::ptr::copy_nonoverlapping(rhs.data_ptr(), dst.add(left_len), right_len);
+        }
+        text
+    }
+
+    /// Joins borrowed strings with one allocation and no intermediate buffer.
+    pub(crate) fn join<'a>(
+        parts: impl Iterator<Item = &'a Self> + Clone,
+        separator: &Self,
+    ) -> Self {
+        let mut first_pass = parts.clone();
+        let Some(first) = first_pass.next() else {
+            return Self::default();
+        };
+        let mut len = first.byte_len();
+        let mut ascii = first.is_ascii();
+        for part in first_pass {
+            len = len
+                .checked_add(separator.byte_len())
+                .and_then(|n| n.checked_add(part.byte_len()))
+                .expect("string length overflows the address space");
+            ascii &= separator.is_ascii() && part.is_ascii();
+        }
+        let text = Self::allocate(len, ascii);
+        let mut written = 0;
+        for (i, part) in parts.enumerate() {
+            let sep = if i == 0 { "" } else { separator.as_str() };
+            for bytes in [sep.as_bytes(), part.as_bytes()] {
+                assert!(bytes.len() <= len - written);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        text.data_ptr().add(written),
+                        bytes.len(),
+                    );
+                }
+                written += bytes.len();
+            }
+        }
+        assert_eq!(written, len);
+        text
     }
 
     /// A one-character string. ASCII characters come from a per-thread table,
@@ -146,6 +217,21 @@ impl OxStr {
             let data = self.ptr.as_ptr().cast::<u8>().add(DATA_OFFSET);
             std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, self.byte_len()))
         }
+    }
+
+    /// The hash for the VM's shared map and set seed. The general `Hash`
+    /// implementation still hashes bytes for compatibility with borrowed str.
+    #[inline]
+    pub(crate) fn collection_hash(&self, compute: impl FnOnce(&str) -> u64) -> u64 {
+        let cache = &self.header().collection_hash;
+        let hash = cache.get();
+        if hash != 0 {
+            return hash;
+        }
+        // Reserve zero for the uninitialized cache.
+        let hash = compute(self.as_str()).max(1);
+        cache.set(hash);
+        hash
     }
 
     /// Whether `a` and `b` are handles to the same allocation.
@@ -361,6 +447,19 @@ mod tests {
             &OxStr::from_char('a')
         ));
         assert_eq!(OxStr::from_char('é').as_str(), "é");
+    }
+
+    #[test]
+    fn collection_hash_is_shared_by_clones() {
+        let key = OxStr::new("éclair");
+        let mut hashes = 0;
+        let mut hash = |_: &str| {
+            hashes += 1;
+            123
+        };
+        assert_eq!(key.collection_hash(&mut hash), 123);
+        assert_eq!(key.clone().collection_hash(&mut hash), 123);
+        assert_eq!(hashes, 1);
     }
 
     #[test]

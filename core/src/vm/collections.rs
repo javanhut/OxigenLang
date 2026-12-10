@@ -7,12 +7,12 @@
 //! each key exists once. Keys with no hashable form (an `Array`, `Map` or
 //! `StructInstance`) are kept out of the index and found by a linear scan.
 
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
 
 use hashbrown::{DefaultHashBuilder, HashTable};
 
-use super::value::{LockFlag, Value};
+use super::value::{LockFlag, OxStr, Value};
 
 /// The hasher every map and set shares, seeded once per process.
 fn hash_builder() -> &'static DefaultHashBuilder {
@@ -61,7 +61,7 @@ fn hash_into<H: Hasher>(v: &Value, h: &mut H) -> bool {
         }
         Value::String(s) => {
             h.write_u8(6);
-            s.as_bytes().hash(h);
+            h.write_u64(string_hash(s));
         }
         Value::None => h.write_u8(7),
         Value::Tuple(t) => {
@@ -74,9 +74,17 @@ fn hash_into<H: Hasher>(v: &Value, h: &mut H) -> bool {
     true
 }
 
+#[inline]
+fn string_hash(s: &OxStr) -> u64 {
+    s.collection_hash(|text| hash_builder().hash_one(text))
+}
+
 /// The key's hash, or `None` when it has no hashable form.
 #[inline]
 fn hash_key(v: &Value) -> Option<u64> {
+    if let Value::String(s) = v {
+        return Some(string_hash(s));
+    }
     let mut h = hash_builder().build_hasher();
     hash_into(v, &mut h).then(|| h.finish())
 }

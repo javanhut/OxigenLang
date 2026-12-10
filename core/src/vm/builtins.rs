@@ -652,7 +652,7 @@ fn builtin_type(args: &[Value]) -> Value {
     Value::String(rc_str(args[0].effective_type_name()))
 }
 
-fn builtin_str(args: &[Value]) -> Value {
+pub(crate) fn builtin_str(args: &[Value]) -> Value {
     if args.len() != 1 {
         return Value::Error(rc_str("str() takes exactly 1 argument"));
     }
@@ -665,7 +665,7 @@ fn builtin_str(args: &[Value]) -> Value {
 }
 
 /// `n` in decimal, written into a stack buffer and copied once into the string.
-fn int_to_str(n: i64) -> crate::vm::value::OxStr {
+pub(crate) fn int_to_str(n: i64) -> crate::vm::value::OxStr {
     const DIGITS: &[u8; 10] = b"0123456789";
     let mut buf = [0u8; 20];
     let mut pos = buf.len();
@@ -1113,6 +1113,15 @@ fn builtin_join(args: &[Value]) -> Value {
         (Value::Array(arr), Value::String(sep)) => {
             use std::fmt::Write as _;
             let arr = arr.borrow();
+            if let Some(values) = arr.as_values()
+                && values.iter().all(|value| matches!(value, Value::String(_)))
+            {
+                let strings = values.iter().map(|value| match value {
+                    Value::String(text) => text,
+                    _ => unreachable!("checked all values above"),
+                });
+                return Value::String(crate::vm::value::OxStr::join(strings, sep));
+            }
             let mut result = String::new();
             for (i, v) in arr.iter().enumerate() {
                 if i > 0 {
@@ -1284,7 +1293,7 @@ fn builtin_sort(args: &[Value]) -> Value {
     match args[0].repr() {
         ValueRepr::Array(arr) => {
             let mut sorted = arr.borrow().clone();
-            sorted.sort_by(sort_order);
+            sorted.sort_values(sort_order);
             Value::Array(Rc::new(RefCell::new(sorted)))
         }
         _ => Value::Error(rc_str("__sort() requires an array")),

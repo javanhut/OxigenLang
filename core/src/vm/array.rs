@@ -6,25 +6,118 @@
 //! uses never shows: every method reads and writes [`Value`]s.
 
 use crate::vm::value::{LockFlag, Value, ValueVec};
-use std::fmt;
+use std::{
+    fmt,
+    mem::ManuallyDrop,
+    ops::{Deref, DerefMut},
+};
 
 /// The elements of an array. See the module docs.
+#[repr(C)]
 #[derive(Clone, Default)]
 pub struct ArrayStore {
     items: Items,
     lock: LockFlag,
 }
 
+#[repr(C, u8)]
 #[derive(Clone)]
 enum Items {
-    Ints(Vec<i64>),
+    Ints(IntStorage) = 0,
     Values(ValueVec),
 }
 
 impl Default for Items {
     fn default() -> Self {
-        Items::Ints(Vec::new())
+        Items::Ints(Vec::new().into())
     }
+}
+
+/// An owning Vec laid out as explicit words for generated code.
+#[repr(C)]
+struct IntStorage {
+    ptr: *mut i64,
+    len: usize,
+    cap: usize,
+}
+
+impl From<Vec<i64>> for IntStorage {
+    fn from(vec: Vec<i64>) -> Self {
+        let mut vec = ManuallyDrop::new(vec);
+        Self {
+            ptr: vec.as_mut_ptr(),
+            len: vec.len(),
+            cap: vec.capacity(),
+        }
+    }
+}
+
+impl IntStorage {
+    fn into_vec(self) -> Vec<i64> {
+        let storage = ManuallyDrop::new(self);
+        // The header owns the allocation and records its initialized prefix.
+        unsafe { Vec::from_raw_parts(storage.ptr, storage.len, storage.cap) }
+    }
+
+    fn mutate<R>(&mut self, f: impl FnOnce(&mut Vec<i64>) -> R) -> R {
+        // Restore the header even if the operation unwinds.
+        struct Restore<'a> {
+            dst: &'a mut IntStorage,
+            vec: Vec<i64>,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                *self.dst = std::mem::take(&mut self.vec).into();
+            }
+        }
+        let vec = std::mem::replace(self, Vec::new().into()).into_vec();
+        let mut restore = Restore { dst: self, vec };
+        f(&mut restore.vec)
+    }
+}
+
+impl Drop for IntStorage {
+    fn drop(&mut self) {
+        // No live slice can outlast the owner.
+        unsafe { drop(Vec::from_raw_parts(self.ptr, self.len, self.cap)) }
+    }
+}
+
+impl Clone for IntStorage {
+    fn clone(&self) -> Self {
+        self.to_vec().into()
+    }
+}
+
+impl Deref for IntStorage {
+    type Target = [i64];
+
+    fn deref(&self) -> &[i64] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl DerefMut for IntStorage {
+    fn deref_mut(&mut self) -> &mut [i64] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+// The integer variant's payload follows the u8 tag, padded to the union's
+// alignment. Both payloads have the same alignment (ValueVec contains a Vec).
+#[cfg(feature = "jit")]
+impl ArrayStore {
+    const INT_PAYLOAD: usize =
+        std::mem::offset_of!(ArrayStore, items) + std::mem::align_of::<Items>();
+    pub(crate) const INT_TAG: i64 = 0;
+    pub(crate) const TAG_OFFSET: i32 = std::mem::offset_of!(ArrayStore, items) as i32;
+    pub(crate) const LOCK_OFFSET: i32 = std::mem::offset_of!(ArrayStore, lock) as i32;
+    pub(crate) const INT_PTR_OFFSET: i32 =
+        (Self::INT_PAYLOAD + std::mem::offset_of!(IntStorage, ptr)) as i32;
+    pub(crate) const INT_LEN_OFFSET: i32 =
+        (Self::INT_PAYLOAD + std::mem::offset_of!(IntStorage, len)) as i32;
+    pub(crate) const INT_CAP_OFFSET: i32 =
+        (Self::INT_PAYLOAD + std::mem::offset_of!(IntStorage, cap)) as i32;
 }
 
 /// The integer in `v`, if it is one.
@@ -45,7 +138,7 @@ impl ArrayStore {
     /// An array of `ints`.
     pub fn from_ints(ints: Vec<i64>) -> ArrayStore {
         ArrayStore {
-            items: Items::Ints(ints),
+            items: Items::Ints(ints.into()),
             lock: LockFlag::default(),
         }
     }
@@ -53,7 +146,7 @@ impl ArrayStore {
     /// An array of `values`, stored as integers when every one is.
     pub fn from_values(values: Vec<Value>) -> ArrayStore {
         let items = if values.iter().all(|v| matches!(v, Value::Integer(_))) {
-            Items::Ints(values.iter().filter_map(int_of).collect())
+            Items::Ints(values.iter().filter_map(int_of).collect::<Vec<_>>().into())
         } else {
             Items::Values(values.into())
         };
@@ -165,7 +258,7 @@ impl ArrayStore {
     /// The elements as a `Vec`, consuming the array.
     pub fn into_vec(self) -> Vec<Value> {
         match self.items {
-            Items::Ints(ints) => ints.into_iter().map(Value::Integer).collect(),
+            Items::Ints(ints) => ints.into_vec().into_iter().map(Value::Integer).collect(),
             Items::Values(values) => values.into_vec(),
         }
     }
@@ -189,7 +282,7 @@ impl ArrayStore {
 
     pub fn push(&mut self, value: Value) {
         if let (Items::Ints(ints), Some(n)) = (&mut self.items, int_of(&value)) {
-            ints.push(n);
+            ints.mutate(|ints| ints.push(n));
             return;
         }
         self.values_storage().push(value);
@@ -198,7 +291,7 @@ impl ArrayStore {
     /// Inserts at `i`. Panics when `i > len`, like `Vec::insert`.
     pub fn insert(&mut self, i: usize, value: Value) {
         if let (Items::Ints(ints), Some(n)) = (&mut self.items, int_of(&value)) {
-            ints.insert(i, n);
+            ints.mutate(|ints| ints.insert(i, n));
             return;
         }
         self.values_storage().insert(i, value);
@@ -206,7 +299,7 @@ impl ArrayStore {
 
     pub fn pop(&mut self) -> Option<Value> {
         match &mut self.items {
-            Items::Ints(ints) => ints.pop().map(Value::Integer),
+            Items::Ints(ints) => ints.mutate(Vec::pop).map(Value::Integer),
             Items::Values(values) => values.pop(),
         }
     }
@@ -214,14 +307,14 @@ impl ArrayStore {
     /// Removes element `i`. Panics when `i` is out of range, like `Vec::remove`.
     pub fn remove(&mut self, i: usize) -> Value {
         match &mut self.items {
-            Items::Ints(ints) => Value::Integer(ints.remove(i)),
+            Items::Ints(ints) => Value::Integer(ints.mutate(|ints| ints.remove(i))),
             Items::Values(values) => values.remove(i),
         }
     }
 
     pub fn truncate(&mut self, len: usize) {
         match &mut self.items {
-            Items::Ints(ints) => ints.truncate(len),
+            Items::Ints(ints) => ints.mutate(|ints| ints.truncate(len)),
             Items::Values(values) => values.truncate(len),
         }
     }
@@ -241,6 +334,17 @@ impl ArrayStore {
         match &mut self.items {
             Items::Ints(ints) => ints.swap(a, b),
             Items::Values(values) => values.swap(a, b),
+        }
+    }
+
+    /// The default language ordering sorts compact integers directly.
+    pub(crate) fn sort_values(
+        &mut self,
+        compare: impl FnMut(&Value, &Value) -> std::cmp::Ordering,
+    ) {
+        match &mut self.items {
+            Items::Ints(ints) => ints.sort_unstable(),
+            Items::Values(values) => values.sort_by(compare),
         }
     }
 
@@ -284,7 +388,7 @@ impl ArrayStore {
 impl PartialEq for ArrayStore {
     fn eq(&self, other: &Self) -> bool {
         match (&self.items, &other.items) {
-            (Items::Ints(a), Items::Ints(b)) => a == b,
+            (Items::Ints(a), Items::Ints(b)) => **a == **b,
             (Items::Values(a), Items::Values(b)) => a == b,
             _ => self.len() == other.len() && self.iter().eq(other.iter()),
         }

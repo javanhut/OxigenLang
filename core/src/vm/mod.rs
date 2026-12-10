@@ -214,7 +214,7 @@ struct CallFrame {
     slot_offset: usize,
     /// When executing a module function, holds the module's globals
     /// so `GetGlobal` can resolve module-scoped variables (e.g. `io` in `toml`).
-    module_globals: Option<Rc<HashMap<String, Value>>>,
+    module_globals: Option<Rc<ModuleScope>>,
 }
 
 impl CallFrame {
@@ -225,10 +225,11 @@ impl CallFrame {
     }
 
     fn read_u16(&mut self) -> u16 {
-        let hi = self.closure.function.chunk.code[self.ip] as u16;
-        let lo = self.closure.function.chunk.code[self.ip + 1] as u16;
+        let bytes = self.closure.function.chunk.code[self.ip..]
+            .first_chunk::<2>()
+            .expect("truncated bytecode operand");
         self.ip += 2;
-        (hi << 8) | lo
+        u16::from_be_bytes(*bytes)
     }
 
     fn read_constant(&self, idx: u16) -> &Value {
@@ -239,7 +240,7 @@ impl CallFrame {
 /// Recover an owned `Rc` from a `JitFrame`'s module-globals raw pointer.
 /// Sound only for pointers produced by `Rc::as_ptr` on an `Rc` that is still
 /// alive at the call site.
-unsafe fn mg_rc(ptr: *const HashMap<String, Value>) -> Option<Rc<HashMap<String, Value>>> {
+unsafe fn mg_rc(ptr: *const ModuleScope) -> Option<Rc<ModuleScope>> {
     if ptr.is_null() {
         return None;
     }
@@ -261,7 +262,7 @@ pub(crate) struct CallFrameHandle {
 pub(crate) struct JitFrame {
     pub(crate) closure_raw: *const ObjClosure,
     pub(crate) slot_offset: usize,
-    pub(crate) module_globals: *const HashMap<String, Value>,
+    pub(crate) module_globals: *const ModuleScope,
     pub(crate) line: u32,
     pub(crate) column: u32,
 }
@@ -564,11 +565,15 @@ impl VM {
     }
 
     fn maybe_compile_current_loop_hot_function(&mut self, frame_idx: usize) {
-        let closure = Rc::clone(&self.frames[frame_idx].closure);
+        let threshold = self.jit.loop_threshold();
+        let closure = &self.frames[frame_idx].closure;
+        if threshold == u32::MAX || closure.jit_state.get() != 0 {
+            return;
+        }
         let loop_count = closure.loop_count.get().saturating_add(1);
         closure.loop_count.set(loop_count);
 
-        if closure.jit_state.get() != 0 || loop_count < self.jit.loop_threshold() {
+        if loop_count < threshold {
             return;
         }
 
@@ -826,6 +831,15 @@ impl VM {
             .ok_or_else(|| self.runtime_error(&format!("module not loaded: {}", path.display())))
     }
 
+    pub(crate) fn module_scope_at(&mut self, path: &Path) -> Result<Rc<ModuleScope>, VMError> {
+        self.module_globals_at(path)?;
+        let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        self.module_cache
+            .get(&key)
+            .map(|module| Rc::clone(&module.scope))
+            .ok_or_else(|| self.runtime_error(&format!("module not loaded: {}", path.display())))
+    }
+
     /// Call a callee `Value` (closure or builtin) with positional `args` from
     /// external Rust code, driving the VM to completion and returning the
     /// result.
@@ -888,32 +902,32 @@ impl VM {
     }
 
     pub(crate) fn handle_get_global(&mut self, name_idx: u16) -> Result<(), VMError> {
-        if !self.has_active_module_globals() {
-            let site = self.active_closure().function.chunk.global_site(name_idx);
-            if let Some(val) = self.globals.read_cached(site) {
-                let val = val.clone();
-                self.push(val);
-                return Ok(());
-            }
+        let site = self.active_closure().function.chunk.global_site(name_idx);
+        let table = self
+            .active_module_globals()
+            .map_or(&self.globals, |scope| &scope.slots);
+        if let Some(val) = table.read_cached(site) {
+            let val = val.clone();
+            self.push(val);
+            return Ok(());
         }
         self.get_global_by_name(name_idx)
     }
 
     /// `GetGlobal` when the name has to be looked up: the first read at a
-    /// site, a read inside a module function, or an undefined name.
+    /// site, a fallback to the caller’s globals, or an undefined name.
     #[cold]
     fn get_global_by_name(&mut self, name_idx: u16) -> Result<(), VMError> {
         let name = self.name_constant(name_idx)?;
+        let site = self.active_closure().function.chunk.global_site(name_idx);
         let found = match self.active_module_globals() {
-            Some(mg) => mg
-                .get(name.as_ref())
-                .or_else(|| self.globals.get(&name))
-                .cloned(),
-            None => {
-                let site = self.active_closure().function.chunk.global_site(name_idx);
-                self.globals.read(site, &name).cloned()
-            }
-        };
+            Some(scope) => scope
+                .slots
+                .read(site, &name)
+                .or_else(|| self.globals.get(&name)),
+            None => self.globals.read(site, &name),
+        }
+        .cloned();
         match found {
             Some(val) => {
                 self.push(val);
@@ -927,8 +941,11 @@ impl VM {
     }
 
     pub(crate) fn handle_set_global(&mut self, name_idx: u16) -> Result<(), VMError> {
-        let function = Rc::clone(&self.active_closure().function);
-        let chunk = &function.chunk;
+        let closure = match self.jit_frame_top().filter(|_| self.jit_executing.get()) {
+            Some(frame) => unsafe { &*frame.closure_raw },
+            None => &self.frames.last().unwrap().closure,
+        };
+        let chunk = &closure.function.chunk;
         let val = self.peek(0).clone();
         let name = || match chunk.constants[usize::from(name_idx)].repr() {
             ValueRepr::String(s) => s.clone(),
@@ -1701,10 +1718,10 @@ impl VM {
         let closure = Rc::new(ObjClosure {
             function: Rc::clone(&template.function),
             upvalues,
-            module_globals: crate::vm::value::ModuleGlobals::from(
+            module_globals: crate::vm::value::ModuleGlobals::from_scope(
                 template
                     .module_globals
-                    .get()
+                    .scope()
                     .or_else(|| self.active_module_globals_rc()),
             ),
             call_count: std::cell::Cell::new(0),
@@ -1750,7 +1767,7 @@ impl VM {
             })
             .collect();
         let closed = crate::vm::value::ObjClosure::closed(Rc::clone(&c.function), vals);
-        closed.module_globals.set(c.module_globals.get());
+        closed.module_globals.set_scope(c.module_globals.scope());
         self.stack[start] = Value::Closure(Rc::new(closed));
     }
 
@@ -1839,7 +1856,7 @@ impl VM {
         &mut self,
         closure_raw: *const ObjClosure,
         slot_offset: usize,
-        module_globals: *const HashMap<String, Value>,
+        module_globals: *const ModuleScope,
         line: u32,
     ) {
         let len = self.jit_frame_view.len;
@@ -2050,7 +2067,7 @@ impl VM {
     /// The module scope of the innermost activation. A JIT frame's answer is
     /// authoritative, including "none".
     #[inline(always)]
-    fn active_module_globals(&self) -> Option<&HashMap<String, Value>> {
+    fn active_module_globals(&self) -> Option<&ModuleScope> {
         if self.jit_executing.get()
             && let Some(frame) = self.jit_frame_top()
         {
@@ -2061,27 +2078,13 @@ impl VM {
 
     /// Owned-`Rc` variant of `active_module_globals` for call paths that
     /// store the dict in a new `CallFrame`/`ObjClosure`.
-    fn active_module_globals_rc(&self) -> Option<Rc<HashMap<String, Value>>> {
+    fn active_module_globals_rc(&self) -> Option<Rc<ModuleScope>> {
         if self.jit_executing.get()
             && let Some(frame) = self.jit_frame_top()
         {
             return unsafe { mg_rc(frame.module_globals) };
         }
         self.frames.last().and_then(|f| f.module_globals.clone())
-    }
-
-    /// Presence-only test for `active_module_globals`.
-    #[inline(always)]
-    pub(crate) fn has_active_module_globals(&self) -> bool {
-        if self.jit_executing.get()
-            && let Some(frame) = self.jit_frame_top()
-        {
-            return !frame.module_globals.is_null();
-        }
-        self.frames
-            .last()
-            .map(|f| f.module_globals.is_some())
-            .unwrap_or(false)
     }
 
     fn format_error_coded(
@@ -2686,6 +2689,13 @@ impl VM {
                 OpCode::SetGlobal => {
                     let idx = self.frames[frame_idx].read_u16();
                     self.handle_set_global(idx)?;
+                    // Statement assignments discard the retained result.
+                    let frame = &mut self.frames[frame_idx];
+                    if frame.closure.function.chunk.code.get(frame.ip) == Some(&(OpCode::Pop as u8))
+                    {
+                        frame.ip += 1;
+                        self.pop_fast();
+                    }
                 }
                 OpCode::DefineGlobal => {
                     let idx = self.frames[frame_idx].read_u16();
@@ -3545,12 +3555,7 @@ impl VM {
             (Value::Float(l), Value::Float(r)) => Ok(Value::Float(l + r)),
             (Value::Integer(l), Value::Float(r)) => Ok(Value::Float(*l as f64 + r)),
             (Value::Float(l), Value::Integer(r)) => Ok(Value::Float(l + *r as f64)),
-            (Value::String(l), Value::String(r)) => {
-                let mut s = String::with_capacity(l.len() + r.len());
-                s.push_str(l);
-                s.push_str(r);
-                Ok(Value::String(rc_str(s)))
-            }
+            (Value::String(l), Value::String(r)) => Ok(Value::String(l.concat(r))),
             (Value::Byte(l), Value::Byte(r)) => {
                 Ok(Value::Integer((*l as i64).wrapping_add(*r as i64)))
             }
@@ -3949,7 +3954,7 @@ impl VM {
 
         match callee.repr() {
             ValueRepr::Closure(closure) => {
-                let module_globals = closure.module_globals.get();
+                let module_globals = closure.module_globals.scope();
                 self.call_closure(Rc::clone(closure), arg_count, named_args, module_globals)
             }
             ValueRepr::Native(native) => {
@@ -4085,7 +4090,7 @@ impl VM {
         &mut self,
         closure: Rc<ObjClosure>,
         arg_count: usize,
-        module_globals: Option<Rc<HashMap<String, Value>>>,
+        module_globals: Option<Rc<ModuleScope>>,
     ) -> Result<(), VMError> {
         let instance_idx = self.stack.len() - 1 - arg_count;
         let instance = self.stack[instance_idx].clone();
@@ -4129,7 +4134,7 @@ impl VM {
                         )
                     })?;
 
-                let owning_module_globals = inst.def.module_globals.get();
+                let owning_module_globals = inst.def.module_globals.scope();
 
                 if let Some(closure) = method.as_closure().cloned() {
                     self.stack[instance_idx] = Value::Closure(Rc::clone(&closure));
@@ -4190,7 +4195,7 @@ impl VM {
                             closure,
                             arg_count,
                             named_args,
-                            Some(Rc::clone(&m.globals)),
+                            Some(Rc::clone(&m.scope)),
                         );
                     }
                     return self.call_value(arg_count, named_args);
@@ -4293,7 +4298,7 @@ impl VM {
         def: &Rc<crate::vm::value::ObjStructDef>,
     ) -> Option<Rc<crate::vm::value::ObjStructDef>> {
         let parent = def.parent.as_ref()?;
-        if let Some(mg) = def.module_globals.get()
+        if let Some(mg) = def.module_globals.scope()
             && let Some(Value::StructDef(pd)) = mg.get(parent)
         {
             return Some(Rc::clone(pd));
@@ -4400,7 +4405,7 @@ impl VM {
         let expected = closure.function.arity as usize;
         let slot_offset = self.stack.len() - expected - 1;
         let stop_depth = self.frames.len();
-        let inherited_mg = closure.module_globals.as_ptr();
+        let inherited_mg = closure.module_globals.scope_ptr();
         let entry_line = closure.function.chunk.lines.first().copied().unwrap_or(0);
         self.jit_frame_push_raw(Rc::as_ptr(closure), slot_offset, inherited_mg, entry_line);
         let vm_ptr = self as *mut VM;
@@ -4448,7 +4453,7 @@ impl VM {
     fn lean_self_name_current(
         &self,
         closure: &Rc<ObjClosure>,
-        module_globals: Option<&HashMap<String, Value>>,
+        module_globals: Option<&ModuleScope>,
     ) -> bool {
         let Some(name) = closure.function.name.as_deref() else {
             return false;
@@ -4464,7 +4469,7 @@ impl VM {
         closure: Rc<ObjClosure>,
         arg_count: usize,
         named_args: &[(String, Value)],
-        module_globals: Option<Rc<HashMap<String, Value>>>,
+        module_globals: Option<Rc<ModuleScope>>,
     ) -> Result<(), VMError> {
         if crate::concurrent::cancelled() {
             return Err(self.runtime_error("task cancelled"));
@@ -4572,7 +4577,7 @@ impl VM {
 
         let slot_offset = self.stack.len() - expected - 1;
 
-        let inherited_mg = module_globals.or_else(|| closure.module_globals.get());
+        let inherited_mg = module_globals.or_else(|| closure.module_globals.scope());
 
         let stop_depth = self.frames.len();
 
@@ -5103,23 +5108,23 @@ impl VM {
             self.runtime_error(&format!("error in module '{}': {}", path_str, e.message))
         })?;
 
-        let globals_rc = Rc::new(std::mem::take(&mut sub_vm.globals).into_map());
-        for value in globals_rc.values() {
+        let scope = Rc::new(ModuleScope::from_slots(std::mem::take(&mut sub_vm.globals)));
+        for (_, value) in scope.slots.iter() {
             match value.repr() {
                 ValueRepr::Closure(closure) => {
-                    closure.module_globals.set(Some(Rc::clone(&globals_rc)));
+                    closure.module_globals.set_scope(Some(Rc::clone(&scope)));
                 }
                 ValueRepr::StructDef(def) => {
-                    def.module_globals.set(Some(Rc::clone(&globals_rc)));
+                    def.module_globals.set_scope(Some(Rc::clone(&scope)));
                 }
                 _ => {}
             }
         }
-        let module = Rc::new(ObjModule {
-            name: path_str.to_string(),
-            globals: globals_rc,
-            hidden: module_hidden,
-        });
+        let module = Rc::new(ObjModule::with_scope(
+            path_str.to_string(),
+            scope,
+            module_hidden,
+        ));
 
         self.module_deps.insert(module_path.clone(), deps);
         self.module_cache.insert(module_path, Rc::clone(&module));

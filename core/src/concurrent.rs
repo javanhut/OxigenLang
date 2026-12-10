@@ -875,9 +875,9 @@ fn rebuild_callee(vm: &mut VM, callee: Callee) -> Result<Value, String> {
         && let Some(path) = &unit.file
     {
         let globals = vm
-            .module_globals_at(path)
+            .module_scope_at(path)
             .map_err(|e| format!("worker init error: {}", e))?;
-        closure.module_globals.set(Some(globals));
+        closure.module_globals.set_scope(Some(globals));
     }
     Ok(Value::Closure(Rc::new(closure)))
 }

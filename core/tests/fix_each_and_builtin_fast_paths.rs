@@ -167,3 +167,38 @@ fn push_returns_its_target_and_reports_errors() {
     assert_error("s := set(1)\npush(s, [1])", "set element");
     assert_error("push(1, 2)", "push() requires an array or set");
 }
+
+#[test]
+fn compact_array_index_and_iteration_observe_aliases_and_promotion() {
+    assert_all(
+        r#"xs := [10, 20, 30]
+alias := xs
+alias[-1] = 31
+alias[0]++
+out := []
+each i, x in xs {
+    push(out, i)
+    push(out, x)
+    option {
+        i == 0 -> { alias[1] = "mixed" }
+    }
+}
+push(out, xs[-1])
+push(out, [7][0])"#,
+        "[0, 11, 1, mixed, 2, 31, 31, 7]",
+    );
+    assert_error("fun go(a) { a[-2] }\ngo([1])", "index -2 out of range");
+    assert_error(
+        "fun go(a) { a[0] = 2 }\nlock a <array> = [1]\ngo(a)",
+        "locked",
+    );
+}
+
+#[test]
+fn string_fast_paths_preserve_text_and_conversion() {
+    assert_all(
+        r#"s := "héllo"
+out := [str(s), "" + s, s + "", s + s, str(-9223372036854775807 - 1)]"#,
+        "[héllo, héllo, héllo, héllohéllo, -9223372036854775808]",
+    );
+}

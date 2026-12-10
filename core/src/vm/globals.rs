@@ -19,7 +19,6 @@ use crate::vm::type_matches;
 use crate::vm::value::{OxStr, Value};
 use hashbrown::HashTable;
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -413,13 +412,6 @@ impl GlobalTable {
             let slot = self.slot(i as u32);
             slot.value().map(|v| (&*slot.name, v))
         })
-    }
-
-    /// The defined globals as a plain map, consuming the table.
-    pub(crate) fn into_map(self) -> HashMap<String, Value> {
-        self.iter()
-            .map(|(name, v)| (name.to_string(), v.clone()))
-            .collect()
     }
 }
 

@@ -30,6 +30,7 @@ use super::scan;
 use super::virt_stack::{VirtConst, VirtSlot, VirtStack};
 use super::{CompiledEntries, CompiledThunk, SpecializedThunkRaw};
 
+mod array;
 mod cache;
 mod counters;
 mod defs;
@@ -495,6 +496,8 @@ impl JitInner {
                 };
 
                 let own_frame_ptr = emit_load_top_jit_frame_ptr(&mut builder, vm_val);
+                let (vm_globals_tag, read_globals_tag) =
+                    emit_global_tags(&mut builder, vm_val, own_frame_ptr);
 
                 let slot_offset_val = builder.ins().load(
                     types::I64,
@@ -825,9 +828,13 @@ impl JitInner {
                             ip += 3;
                         }
                         OpCode::Index => {
-                            let call = builder.ins().call(refs.index_fast_array_int, &[vm_val]);
-                            let status = builder.inst_results(call)[0];
-                            emit_early_exit_on_err(&mut builder, exit_block, status);
+                            array::emit_index(
+                                &mut builder,
+                                vm_val,
+                                refs.index_fast_array_int,
+                                exit_block,
+                                false,
+                            );
                             ip += 1;
                         }
                         OpCode::Lock => {
@@ -841,14 +848,13 @@ impl JitInner {
                             if !virt_stack.is_empty() {
                                 virt_stack.flush_to_memory(&mut builder, vm_val);
                             }
-                            let func = if op == OpCode::IndexAssign {
+                            let write = op == OpCode::IndexAssign;
+                            let helper = if write {
                                 refs.index_assign
                             } else {
                                 refs.index_existing
                             };
-                            let call = builder.ins().call(func, &[vm_val]);
-                            let status = builder.inst_results(call)[0];
-                            emit_early_exit_on_err(&mut builder, exit_block, status);
+                            array::emit_index(&mut builder, vm_val, helper, exit_block, write);
                             ip += 1;
                         }
                         OpCode::IterLen
@@ -1101,8 +1107,10 @@ impl JitInner {
                                 } else {
                                     0
                                 };
-                                let index = match register(&m.index_slot) {
-                                    Some(var) => builder.use_var(var),
+                                let register_index =
+                                    register(&m.index_slot).map(|var| builder.use_var(var));
+                                let index = match register_index {
+                                    Some(index) => index,
                                     None => {
                                         mode |= crate::jit::runtime::ITER_NEXT_INDEX_IN_SLOT;
                                         builder.ins().iconst(types::I64, 0)
@@ -1111,6 +1119,21 @@ impl JitInner {
                                 let (line, col) = chunk_loc(chunk, ip + 3);
                                 emit_store_current_loc(&mut builder, own_frame_ptr, line, col);
                                 last_emitted_loc = Some((line, col));
+                                let slow_block = builder.create_block();
+                                let body_block = builder.create_block();
+                                array::emit_each(
+                                    &mut builder,
+                                    vm_val,
+                                    slot_offset_val,
+                                    m.iter_slot,
+                                    m.index_slot,
+                                    register_index,
+                                    m.entry,
+                                    slow_block,
+                                    body_block,
+                                    blocks[&m.exit_target],
+                                );
+                                builder.switch_to_block(slow_block);
                                 let iter_slot =
                                     builder.ins().iconst(types::I32, i64::from(m.iter_slot));
                                 let index_slot =
@@ -1121,7 +1144,6 @@ impl JitInner {
                                     &[vm_val, iter_slot, index_slot, index, mode],
                                 );
                                 let status = builder.inst_results(call)[0];
-                                let body_block = builder.create_block();
                                 let stop_block = builder.create_block();
                                 builder.ins().brif(status, stop_block, &[], body_block, &[]);
 
@@ -1851,28 +1873,19 @@ impl JitInner {
 
                         OpCode::GetGlobal => {
                             let idx = read_u16(code, ip + 1);
-                            let site = emit_global_site_check(
-                                &mut builder,
-                                vm_val,
-                                chunk.global_site(idx),
-                            );
-                            use cranelift_codegen::ir::MemFlagsData;
-                            use cranelift_codegen::ir::condcodes::IntCC;
+                            use cranelift_codegen::ir::{MemFlagsData, condcodes::IntCC};
                             let flags = MemFlagsData::trusted();
                             let slow_block = builder.create_block();
                             let cont_block = builder.create_block();
                             let check_defined = builder.create_block();
-                            let module_globals = builder.ins().load(
-                                ptr_ty,
-                                flags,
-                                own_frame_ptr,
-                                JitFrame::OFFSET_MODULE_GLOBALS,
+                            let site = emit_global_site_check(
+                                &mut builder,
+                                read_globals_tag,
+                                chunk.global_site(idx),
                             );
-                            let in_main = builder.ins().icmp_imm_u(IntCC::Equal, module_globals, 0);
-                            let usable = builder.ins().band(in_main, site.matches);
                             builder
                                 .ins()
-                                .brif(usable, check_defined, &[], slow_block, &[]);
+                                .brif(site.matches, check_defined, &[], slow_block, &[]);
 
                             builder.switch_to_block(check_defined);
                             let slot = builder.ins().load(
@@ -1950,7 +1963,7 @@ impl JitInner {
                             let idx = read_u16(code, ip + 1);
                             let site = emit_global_site_check(
                                 &mut builder,
-                                vm_val,
+                                vm_globals_tag,
                                 chunk.global_site(idx),
                             );
                             use cranelift_codegen::ir::MemFlagsData;
@@ -2452,7 +2465,7 @@ impl JitInner {
                             let err_block = builder.create_block();
                             builder.append_block_param(err_block, types::I32);
 
-                            let not_closure_block = if arg_count == 1 {
+                            let not_closure_block = if matches!(arg_count, 1 | 2) {
                                 builder.create_block()
                             } else {
                                 miss_block
@@ -2466,7 +2479,18 @@ impl JitInner {
                             );
                             if arg_count == 1 {
                                 builder.switch_to_block(not_closure_block);
-                                emit_inline_len_of_ascii_str(
+                                emit_inline_unary_builtin(
+                                    &mut builder,
+                                    vm_val,
+                                    callee_ptr,
+                                    callee_slot,
+                                    refs.str_int,
+                                    miss_block,
+                                    ok_block,
+                                );
+                            } else if arg_count == 2 {
+                                builder.switch_to_block(not_closure_block);
+                                array::emit_push(
                                     &mut builder,
                                     vm_val,
                                     callee_ptr,
@@ -4059,24 +4083,47 @@ fn emit_param_type_guard(
     done_block
 }
 
-/// Branches on a u32 status produced by a helper call: non-zero returns the
-/// status from the thunk; zero continues in a fresh "ok" block.
-/// A [`GlobalSite`]'s address in emitted code, and whether its cached slot
-/// belongs to the running VM's globals.
+/// A [`GlobalSite`]'s address in emitted code and whether the cached slot
+/// belongs to the activation's lookup or assignment table.
 struct EmittedSite {
     site_ptr: cranelift_codegen::ir::Value,
     matches: cranelift_codegen::ir::Value,
 }
 
-/// Emits the comparison of `site`'s tag against the running VM's globals tag.
-/// `site` belongs to a function the engine retains for as long as the code exists.
+/// The lookup and assignment tables stay fixed for an activation. Reads
+/// give precedence to its module, while assignment targets the VM globals.
+fn emit_global_tags(
+    builder: &mut FunctionBuilder<'_>,
+    vm: cranelift_codegen::ir::Value,
+    frame: cranelift_codegen::ir::Value,
+) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value) {
+    use cranelift_codegen::ir::{MemFlagsData, condcodes::IntCC};
+    let flags = MemFlagsData::trusted();
+    let vm_tag = builder
+        .ins()
+        .load(types::I64, flags, vm, vm_globals_tag_offset());
+    let scope = builder
+        .ins()
+        .load(types::I64, flags, frame, JitFrame::OFFSET_MODULE_GLOBALS);
+    let in_module = builder.ins().icmp_imm_u(IntCC::NotEqual, scope, 0);
+    let vm_tag_addr = builder
+        .ins()
+        .iadd_imm_s(vm, i64::from(vm_globals_tag_offset()));
+    let scope_tag_addr = builder
+        .ins()
+        .iadd_imm_s(scope, i64::from(crate::vm::value::ModuleScope::TAG_OFFSET));
+    let read_tag_addr = builder.ins().select(in_module, scope_tag_addr, vm_tag_addr);
+    let read_tag = builder.ins().load(types::I64, flags, read_tag_addr, 0);
+    (vm_tag, read_tag)
+}
+
+/// `site` belongs to a function the engine retains while the code exists.
 fn emit_global_site_check(
     builder: &mut FunctionBuilder<'_>,
-    vm_val: cranelift_codegen::ir::Value,
+    tag: cranelift_codegen::ir::Value,
     site: &GlobalSite,
 ) -> EmittedSite {
-    use cranelift_codegen::ir::MemFlagsData;
-    use cranelift_codegen::ir::condcodes::IntCC;
+    use cranelift_codegen::ir::{MemFlagsData, condcodes::IntCC};
     let flags = MemFlagsData::trusted();
     let site_ptr = builder
         .ins()
@@ -4084,13 +4131,11 @@ fn emit_global_site_check(
     let site_tag = builder
         .ins()
         .load(types::I64, flags, site_ptr, GlobalSite::OFFSET_TAG);
-    let vm_tag = builder
-        .ins()
-        .load(types::I64, flags, vm_val, vm_globals_tag_offset());
-    let matches = builder.ins().icmp(IntCC::Equal, site_tag, vm_tag);
+    let matches = builder.ins().icmp(IntCC::Equal, site_tag, tag);
     EmittedSite { site_ptr, matches }
 }
 
+/// Branches on a helper's status, exiting the thunk on error.
 fn emit_early_exit_on_err(
     builder: &mut FunctionBuilder<'_>,
     exit_block: Block,
@@ -5109,17 +5154,18 @@ fn emit_mixed_mode_int_arith(
 /// Emits IR for an arithmetic opcode that has an inline int+int fast path. The
 /// sequence checks the top-two values' tag bytes; if both are `Value::Integer`,
 /// it performs `op` inline on their i64 payloads (wrapping semantics), writes
-/// the result back in place, then calls the `stack_pop_one` helper to drop the
-/// duplicate top. Otherwise it falls through to `slow_helper`.
+/// the result back in place and shortens the stack. String addition uses
+/// the string allocator directly. Other operand types use `slow_helper`.
 fn emit_int_fast_arith(
     builder: &mut FunctionBuilder<'_>,
     exit_block: Block,
-    _refs: &HelperRefs,
+    refs: &HelperRefs,
     vm_val: cranelift_codegen::ir::Value,
     op: IntArithOp,
     slow_helper: FuncRef,
 ) {
-    use cranelift_codegen::ir::MemFlagsData;
+    use crate::vm::value::VALUE_TAG_STRING;
+    use cranelift_codegen::ir::{MemFlagsData, condcodes::IntCC};
 
     let stack_ptr = emit_load_stack_ptr(builder, vm_val);
     let stack_len = emit_load_stack_len(builder, vm_val);
@@ -5189,6 +5235,27 @@ fn emit_int_fast_arith(
     builder.ins().jump(continue_block, &[]);
 
     builder.switch_to_block(slow_block);
+    if matches!(op, IntArithOp::Add) {
+        let a_string = builder
+            .ins()
+            .icmp_imm_u(IntCC::Equal, tag_a, i64::from(VALUE_TAG_STRING));
+        let b_string = builder
+            .ins()
+            .icmp_imm_u(IntCC::Equal, tag_b, i64::from(VALUE_TAG_STRING));
+        let both_strings = builder.ins().band(a_string, b_string);
+        let concat = builder.create_block();
+        let generic = builder.create_block();
+        builder.ins().brif(both_strings, concat, &[], generic, &[]);
+        builder.switch_to_block(concat);
+        builder
+            .ins()
+            .call(refs.concat_strings, &[val_a_ptr, val_b_ptr]);
+        builder
+            .ins()
+            .store(flags, len_minus_1, vm_val, vm_stack_view_len_offset());
+        builder.ins().jump(continue_block, &[]);
+        builder.switch_to_block(generic);
+    }
     let call = builder.ins().call(slow_helper, &[vm_val]);
     let status = builder.inst_results(call)[0];
     let err_block = builder.create_block();
@@ -5573,20 +5640,16 @@ fn emit_inline_replace_top2_with_bool(
         .store(flags, new_top, vm_val, vm_stack_view_len_offset());
 }
 
-/// Inline `jit_pop` for a top-of-stack primitive-tag value. Reads the top tag
-/// byte, and if it is in the primitive range (0..=6), decrements
-/// `stack_view.len`. Otherwise falls back to the helper so Rc-bearing values are
-/// dropped correctly.
-#[inline]
-/// Emits `len(s)` for a call of the `len` builtin on a shared ASCII string:
+/// Emits the common `str` and `len` builtin calls. For a shared ASCII string,
 /// the callee slot becomes the character count and the argument's reference
 /// is released. Branches to `ok_block` when it applies and to `fallback`
 /// otherwise, with the stack untouched.
-fn emit_inline_len_of_ascii_str(
+fn emit_inline_unary_builtin(
     builder: &mut FunctionBuilder<'_>,
     vm_val: cranelift_codegen::ir::Value,
     callee_ptr: cranelift_codegen::ir::Value,
     callee_slot: cranelift_codegen::ir::Value,
+    str_int: cranelift_codegen::ir::FuncRef,
     fallback: Block,
     ok_block: Block,
 ) {
@@ -5612,10 +5675,55 @@ fn emit_inline_len_of_ascii_str(
     );
     let len_fn = crate::vm::builtins::builtin_len as BuiltinFn as usize as i64;
     let is_len = builder.ins().icmp_imm_s(IntCC::Equal, func, len_fn);
-    let check_arg = builder.create_block();
-    builder.ins().brif(is_len, check_arg, &[], fallback, &[]);
+    let check_len_arg = builder.create_block();
+    let check_str_fn = builder.create_block();
+    builder
+        .ins()
+        .brif(is_len, check_len_arg, &[], check_str_fn, &[]);
 
-    builder.switch_to_block(check_arg);
+    builder.switch_to_block(check_str_fn);
+    let str_fn = crate::vm::builtins::builtin_str as BuiltinFn as usize as i64;
+    let is_str_fn = builder.ins().icmp_imm_s(IntCC::Equal, func, str_fn);
+    let convert = builder.create_block();
+    builder.ins().brif(is_str_fn, convert, &[], fallback, &[]);
+
+    builder.switch_to_block(convert);
+    let arg_ptr = builder.ins().iadd_imm_s(callee_ptr, VALUE_SIZE as i64);
+    let arg_tag = builder.ins().load(types::I8, flags, arg_ptr, 0);
+    let is_string = builder
+        .ins()
+        .icmp_imm_u(IntCC::Equal, arg_tag, i64::from(VALUE_TAG_STRING));
+    let identity = builder.create_block();
+    let check_int = builder.create_block();
+    builder.ins().brif(is_string, identity, &[], check_int, &[]);
+
+    builder.switch_to_block(identity);
+    // Move the string argument into the result, retaining its existing reference.
+    emit_copy_value(builder, arg_ptr, callee_ptr);
+    let new_len = builder.ins().iadd_imm_s(callee_slot, 1);
+    builder
+        .ins()
+        .store(flags, new_len, vm_val, vm_stack_view_len_offset());
+    builder.ins().jump(ok_block, &[]);
+
+    builder.switch_to_block(check_int);
+    let is_int = builder
+        .ins()
+        .icmp_imm_u(IntCC::Equal, arg_tag, i64::from(VALUE_TAG_INTEGER));
+    let convert_int = builder.create_block();
+    builder.ins().brif(is_int, convert_int, &[], fallback, &[]);
+    builder.switch_to_block(convert_int);
+    let number = builder
+        .ins()
+        .load(types::I64, flags, arg_ptr, VALUE_INT_PAYLOAD_OFFSET as i32);
+    builder.ins().call(str_int, &[callee_ptr, number]);
+    let new_len = builder.ins().iadd_imm_s(callee_slot, 1);
+    builder
+        .ins()
+        .store(flags, new_len, vm_val, vm_stack_view_len_offset());
+    builder.ins().jump(ok_block, &[]);
+
+    builder.switch_to_block(check_len_arg);
     let arg_ptr = builder.ins().iadd_imm_s(callee_ptr, VALUE_SIZE as i64);
     let arg_tag = builder.ins().load(types::I8, flags, arg_ptr, 0);
     let is_str = builder
@@ -5666,6 +5774,10 @@ fn emit_inline_len_of_ascii_str(
     builder.ins().jump(ok_block, &[]);
 }
 
+/// Inline `jit_pop` for a top-of-stack primitive-tag value. Reads the top tag
+/// byte, and if it is in the primitive range (0..=6), decrements
+/// `stack_view.len`. Otherwise falls back to the helper so Rc-bearing values are
+/// dropped correctly.
 fn emit_inline_pop_tag_gated(
     builder: &mut FunctionBuilder<'_>,
     refs: &HelperRefs,

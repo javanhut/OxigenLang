@@ -393,24 +393,37 @@ pub unsafe extern "C" fn jit_iter_next(
         index
     };
     let iterable = vm.stack_slot(base + iter_slot as usize);
-    let step = if mode & ITER_NEXT_ENTRY == 0
-        && let Value::Array(items) = iterable
-        && let Ok(i) = usize::try_from(index)
-    {
-        Ok(items.borrow().get(i).map(|v| (None, v)))
-    } else {
-        let position = Value::Integer(index);
-        match vm.iter_len(iterable) {
-            Ok(len) if len > index => {
-                if mode & ITER_NEXT_ENTRY != 0 {
-                    vm.iter_entry(iterable, &position)
-                        .map(|(k, v)| Some((Some(k), v)))
+    let entry = mode & ITER_NEXT_ENTRY != 0;
+    let step = match (iterable, usize::try_from(index)) {
+        (Value::Array(items), Ok(i)) => Ok(items
+            .borrow()
+            .get(i)
+            .map(|v| (entry.then_some(Value::Integer(index)), v))),
+        (Value::Map(items), Ok(i)) => {
+            let mut items = items.borrow_mut();
+            items.compact();
+            Ok(items.get_index(i).map(|(k, v)| {
+                if entry {
+                    (Some(k.clone()), v.clone())
                 } else {
-                    vm.iter_get(iterable, &position).map(|v| Some((None, v)))
+                    (None, Value::tuple(vec![k.clone(), v.clone()]))
                 }
+            }))
+        }
+        _ => {
+            let position = Value::Integer(index);
+            match vm.iter_len(iterable) {
+                Ok(len) if len > index => {
+                    if entry {
+                        vm.iter_entry(iterable, &position)
+                            .map(|(k, v)| Some((Some(k), v)))
+                    } else {
+                        vm.iter_get(iterable, &position).map(|v| Some((None, v)))
+                    }
+                }
+                Ok(_) => Ok(None),
+                Err(e) => Err(e),
             }
-            Ok(_) => Ok(None),
-            Err(e) => Err(e),
         }
     };
     match step {
@@ -840,6 +853,24 @@ macro_rules! binop_fallible {
             }
         }
     };
+}
+
+/// Formats an integer directly into the slot occupied by the guarded builtin.
+pub unsafe extern "C" fn jit_str_int(dst: *mut Value, n: i64) {
+    unsafe { dst.write(Value::String(crate::vm::builtins::int_to_str(n))) };
+}
+
+/// Replaces two guarded string operands with the result in the left slot.
+/// Generated code removes the consumed right slot from the stack afterward.
+pub unsafe extern "C" fn jit_concat_strings(left: *mut Value, right: *mut Value) {
+    unsafe {
+        let (Value::String(a), Value::String(b)) = (&*left, &*right) else {
+            unreachable!("JIT checked the string tags");
+        };
+        let result = a.concat(b);
+        *left = Value::String(result);
+        std::ptr::drop_in_place(right);
+    }
 }
 
 binop_fallible!(jit_op_add, binary_add, Add);
@@ -1342,7 +1373,7 @@ pub unsafe extern "C" fn jit_op_method_call_ic(
         && !cache.struct_def_raw.is_null()
     {
         let closure = Rc::clone(cached_closure);
-        let owning_mg = struct_def.module_globals.get();
+        let owning_mg = struct_def.module_globals.scope();
         let before_depth = vm.frames_len();
         return match vm.call_struct_method_with_closure(closure, ac, owning_mg) {
             Ok(()) => {
@@ -1412,7 +1443,7 @@ pub unsafe extern "C" fn jit_op_method_call_ic(
             }
             cache.struct_def = Some(Rc::clone(&struct_def));
             cache.closure = Some(Rc::clone(&closure));
-            let owning_mg = struct_def.module_globals.get();
+            let owning_mg = struct_def.module_globals.scope();
             let before_depth = vm.frames_len();
             match vm.call_struct_method_with_closure(closure, ac, owning_mg) {
                 Ok(()) => {

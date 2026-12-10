@@ -1,0 +1,16 @@
+fun run(n <int>) <int> {
+    total := 0
+    round := 0
+    repeat when round < n {
+        round = round + 1
+        s := ""
+        step := 0
+        repeat when step < 64 {
+            step = step + 1
+            s = s + "abc123"
+        }
+        total = total + len(s)
+    }
+    total
+}
+println(run(30000))

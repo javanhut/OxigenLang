@@ -1,0 +1,14 @@
+introduce strings
+
+fun run(n <int>) <int> {
+    text := "alpha,beta,gamma,delta,epsilon,zeta,eta,theta"
+    total := 0
+    round := 0
+    repeat when round < n {
+        round = round + 1
+        parts := strings.split(text, ",")
+        total = total + len(parts) + len(parts[3])
+    }
+    total
+}
+println(run(500000))

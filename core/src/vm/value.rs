@@ -24,6 +24,8 @@ pub const VALUE_TAG_STRUCT_INSTANCE: u8 = 15;
 pub const VALUE_TAG_NONE: u8 = 6;
 /// Numeric tag of `Value::String`. Pinned by `value_string_and_builtin_tags_are_pinned`.
 pub const VALUE_TAG_STRING: u8 = 7;
+#[cfg(feature = "jit")]
+pub(crate) const VALUE_TAG_ARRAY: u8 = 8;
 /// Numeric tag of `Value::Builtin`. Pinned by `value_string_and_builtin_tags_are_pinned`.
 pub const VALUE_TAG_BUILTIN: u8 = 13;
 
@@ -180,14 +182,15 @@ mod layout_tests {
         let dict = Rc::new(HashMap::from([("x".to_string(), Value::Integer(1))]));
         let mg = ModuleGlobals::from(Some(Rc::clone(&dict)));
 
-        let first_word =
-            unsafe { *(&mg as *const ModuleGlobals as *const *const HashMap<String, Value>) };
+        let first_word = unsafe { *(&mg as *const ModuleGlobals as *const *const ModuleScope) };
+        let scope = mg.scope().unwrap();
         assert_eq!(
             first_word,
-            Rc::as_ptr(&dict),
+            Rc::as_ptr(&scope),
             "raw view must be at offset 0"
         );
-        assert_eq!(first_word, mg.as_ptr());
+        assert_eq!(first_word, mg.scope_ptr());
+        assert_eq!(mg.as_ptr(), Rc::as_ptr(&dict));
         assert!(mg.get().unwrap().contains_key("x"));
 
         mg.set(None);
@@ -233,6 +236,61 @@ mod layout_tests {
         drop(extra);
         let restored = unsafe { *rcbox_ptr };
         assert_eq!(restored, before, "drop must restore the strong count");
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn compact_array_and_borrow_layout_is_pinned() {
+        let cell = Rc::new(RefCell::new(ArrayStore::from_ints(vec![41, 42])));
+        let value = Value::Array(Rc::clone(&cell));
+        assert_eq!(value.tag(), VALUE_TAG_ARRAY);
+        let value_ptr = std::ptr::from_ref(&value).cast::<u8>();
+        unsafe {
+            let rc = value_ptr
+                .add(VALUE_INT_PAYLOAD_OFFSET)
+                .cast::<*const u8>()
+                .read();
+            let cell_ptr = rc.add(RC_VALUE_OFFSET);
+            assert_eq!(cell_ptr, Rc::as_ptr(&cell).cast::<u8>());
+            let header = cell_ptr.add(REF_CELL_VALUE_OFFSET);
+            assert_eq!(header, cell.as_ptr().cast::<u8>());
+            let borrow = cell_ptr.cast::<isize>();
+            assert_eq!(borrow.read(), 0);
+            {
+                let read = cell.borrow();
+                assert_eq!(borrow.read(), 1);
+                assert_eq!(
+                    header.offset(ArrayStore::TAG_OFFSET as isize).read(),
+                    ArrayStore::INT_TAG as u8
+                );
+                let ptr = header
+                    .offset(ArrayStore::INT_PTR_OFFSET as isize)
+                    .cast::<*const i64>()
+                    .read();
+                let len = header
+                    .offset(ArrayStore::INT_LEN_OFFSET as isize)
+                    .cast::<usize>()
+                    .read();
+                let cap = header
+                    .offset(ArrayStore::INT_CAP_OFFSET as isize)
+                    .cast::<usize>()
+                    .read();
+                assert_eq!(
+                    std::slice::from_raw_parts(ptr, len),
+                    read.as_ints().unwrap()
+                );
+                assert!(cap >= len);
+            }
+            let mut write = cell.borrow_mut();
+            assert_eq!(borrow.read(), -1);
+            write.lock();
+            assert_eq!(header.offset(ArrayStore::LOCK_OFFSET as isize).read(), 1);
+            write.set(0, Value::None);
+            assert_ne!(
+                header.offset(ArrayStore::TAG_OFFSET as isize).read(),
+                ArrayStore::INT_TAG as u8
+            );
+        }
     }
 
     /// The field buffer pointer sits at a constant byte offset in `ObjStructInstance.fields.ptr`.
@@ -307,6 +365,7 @@ pub struct ValueVec(pub Vec<Value>, pub LockFlag);
 /// Set on a collection that `lock` made read-only. Cloning the contents (as
 /// `copy`, slicing and concatenation do) gives an unlocked copy, and the flag
 /// never affects equality.
+#[repr(transparent)]
 #[derive(Default, Debug)]
 pub struct LockFlag(bool);
 
@@ -710,34 +769,93 @@ pub struct LocalInfo {
     pub type_constraint: Option<String>,
 }
 
-/// The globals of the module a closure or struct def was defined in: the scope its free names resolve against. `None` for definitions in the main script, which resolve against the VM's own globals.
-///
-/// Tagged once the module finishes loading (`VM::import_module`). `ptr` mirrors `rc` as a raw pointer at offset 0 (`#[repr(C)]`); `set` is the only writer.
+/// An immutable module symbol table shared by its closures and structs.
+#[repr(C)]
+#[derive(Debug)]
+pub(crate) struct ModuleScope {
+    pub(crate) slots: crate::vm::globals::GlobalTable,
+    exports: Rc<HashMap<String, Value>>,
+}
+
+impl ModuleScope {
+    #[cfg(feature = "jit")]
+    pub(crate) const TAG_OFFSET: i32 =
+        (std::mem::offset_of!(Self, slots) + crate::vm::globals::GlobalTable::OFFSET_TAG) as i32;
+
+    pub(crate) fn from_slots(slots: crate::vm::globals::GlobalTable) -> Self {
+        let exports = Rc::new(
+            slots
+                .iter()
+                .map(|(name, v)| (name.to_owned(), v.clone()))
+                .collect(),
+        );
+        Self { slots, exports }
+    }
+
+    fn from_exports(exports: Rc<HashMap<String, Value>>) -> Self {
+        let mut slots = crate::vm::globals::GlobalTable::new();
+        for (name, value) in exports.iter() {
+            slots.put(name, value.clone());
+        }
+        Self { slots, exports }
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<&Value> {
+        self.slots.get(name)
+    }
+}
+
+/// The globals of the module a closure or struct was defined in. The
+/// pointer at offset zero is the view used by generated code.
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct ModuleGlobals {
-    ptr: Cell<*const HashMap<String, Value>>,
-    rc: RefCell<Option<Rc<HashMap<String, Value>>>>,
+    ptr: Cell<*const ModuleScope>,
+    scope: RefCell<Option<Rc<ModuleScope>>>,
 }
 
 impl ModuleGlobals {
-    /// Defined in the main script — no owning module.
     pub fn none() -> Self {
         Self::default()
     }
 
     pub fn get(&self) -> Option<Rc<HashMap<String, Value>>> {
-        self.rc.borrow().clone()
+        self.scope
+            .borrow()
+            .as_ref()
+            .map(|scope| Rc::clone(&scope.exports))
     }
 
     pub fn set(&self, globals: Option<Rc<HashMap<String, Value>>>) {
-        self.ptr
-            .set(globals.as_ref().map_or(std::ptr::null(), Rc::as_ptr));
-        *self.rc.borrow_mut() = globals;
+        self.set_scope(globals.map(|exports| Rc::new(ModuleScope::from_exports(exports))));
     }
 
-    /// Raw view for the JIT, which stores it into a `JitFrame`. Null = none.
     pub fn as_ptr(&self) -> *const HashMap<String, Value> {
+        self.scope
+            .borrow()
+            .as_ref()
+            .map_or(std::ptr::null(), |scope| Rc::as_ptr(&scope.exports))
+    }
+
+    pub(crate) fn scope(&self) -> Option<Rc<ModuleScope>> {
+        self.scope.borrow().clone()
+    }
+
+    pub(crate) fn set_scope(&self, scope: Option<Rc<ModuleScope>>) {
+        // Acquire the mutable borrow before changing the raw mirror.
+        let mut stored = self.scope.borrow_mut();
+        self.ptr
+            .set(scope.as_ref().map_or(std::ptr::null(), Rc::as_ptr));
+        *stored = scope;
+    }
+
+    pub(crate) fn from_scope(scope: Option<Rc<ModuleScope>>) -> Self {
+        let globals = Self::none();
+        globals.set_scope(scope);
+        globals
+    }
+
+    pub(crate) fn scope_ptr(&self) -> *const ModuleScope {
         self.ptr.get()
     }
 }
@@ -750,7 +868,6 @@ impl From<Option<Rc<HashMap<String, Value>>>> for ModuleGlobals {
     }
 }
 
-/// A closure: a compiled function + captured upvalues.
 #[derive(Debug)]
 pub struct ObjClosure {
     pub function: Rc<Function>,
@@ -1093,9 +1210,33 @@ impl Drop for ObjEnumInstance {
 #[derive(Debug)]
 pub struct ObjModule {
     pub name: String,
+    pub(crate) scope: Rc<ModuleScope>,
     pub globals: Rc<HashMap<String, Value>>,
     /// Names the module declared with `hide`. They stay in `globals` but are refused across the module boundary: `mod.name` and `introduce {name} from mod` both refuse.
     pub hidden: std::collections::HashSet<String>,
+}
+
+impl ObjModule {
+    pub fn new(
+        name: String,
+        globals: Rc<HashMap<String, Value>>,
+        hidden: std::collections::HashSet<String>,
+    ) -> Self {
+        Self::with_scope(name, Rc::new(ModuleScope::from_exports(globals)), hidden)
+    }
+
+    pub(crate) fn with_scope(
+        name: String,
+        scope: Rc<ModuleScope>,
+        hidden: std::collections::HashSet<String>,
+    ) -> Self {
+        Self {
+            name,
+            globals: Rc::clone(&scope.exports),
+            scope,
+            hidden,
+        }
+    }
 }
 
 impl Value {

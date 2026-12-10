@@ -835,11 +835,11 @@ mod imp {
                         return Err("declarations must be a map of name to C signature".into());
                     }
                 }
-                Ok(Value::Module(Rc::new(ObjModule {
-                    name: label,
-                    globals: Rc::new(globals),
-                    hidden: Default::default(),
-                })))
+                Ok(Value::Module(Rc::new(ObjModule::new(
+                    label,
+                    Rc::new(globals),
+                    Default::default(),
+                ))))
             })(),
             "open",
         )
