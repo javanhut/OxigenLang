@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added: assigning to several indexes and fields at once
+
+`arr[i], arr[j] = arr[j], arr[i]` swaps two elements, and `p.x, p.y = p.y, p.x`
+two fields. Variables, indexes and fields can be mixed. Every value is computed
+before anything is written. One array or tuple on the right is unpacked. It
+compiles to the same reads and writes as a swap through a temporary variable,
+with nothing allocated. See [Variables](docs/variables.md#multiple-assignment-and-swapping).
+
 ### Added: execution tracing
 
 `vm.set_trace(options, sink)` reports a step before each statement of the

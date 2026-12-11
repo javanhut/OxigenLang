@@ -211,6 +211,36 @@ The number of names on the left must match the number of elements on the right â
 x, y := [1, 2, 3]   // error: expected 2 values, got 3
 ```
 
+## Multiple Assignment and Swapping
+
+`=` assigns several targets at once: variables, array or map elements, and
+struct fields. Every value on the right is computed before anything is
+written, so two targets can swap without a temporary:
+
+```oxi
+a, b := 1, 2
+a, b = b, a
+println(a, b)              // 2 1
+
+arr := [1, 2, 3]
+arr[0], arr[2] = arr[2], arr[0]
+println(arr)               // [3, 2, 1]
+
+struct Point {
+    x <int>
+    y <int>
+}
+p := Point(x=1, y=2)
+p.x, p.y = p.y, p.x
+println(p.x, p.y)          // 2 1
+```
+
+The targets are then assigned left to right, so in `i, arr[i] = 2, 9` the index
+is the new `i`. One array or tuple on the right is unpacked into the targets:
+`arr[0], arr[1] = pair`. On indexes and fields `:=` means the same as `=` (as
+in `arr[i] := v`). A swap costs the same as writing it out with a temporary
+variable, and nothing is allocated.
+
 ## Shadowing
 
 Typed variables can be shadowed in inner scopes. The outer binding is unaffected:

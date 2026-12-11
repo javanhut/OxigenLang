@@ -843,6 +843,88 @@ impl Parser {
         }
     }
 
+    /// Whether an `=` or `:=` follows on this line, outside any brackets: what
+    /// tells `a[i], a[j] = ...` from a comma that ends an `option` arm (`n < 2 -> n,`).
+    fn assignment_ends_line(&mut self) -> bool {
+        let mut depth = 0usize;
+        let mut idx = 0;
+        loop {
+            match self.peek_nth(idx).token_type {
+                TokenType::LParen | TokenType::LBracket | TokenType::LBrace => depth += 1,
+                TokenType::RParen | TokenType::RBracket | TokenType::RBrace => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                TokenType::Newline | TokenType::Eof => return false,
+                TokenType::Assign | TokenType::Walrus if depth == 0 => return true,
+                _ => {}
+            }
+            idx += 1;
+        }
+    }
+
+    /// `first, more... = values...` where some target is an index or a field.
+    /// `curr_token` ends `first`; `peek_token` is the comma after it.
+    fn parse_multi_assign(&mut self, first: Expression) -> Option<Statement> {
+        let mut targets = vec![first];
+        while self.peek_token.token_type == TokenType::Comma {
+            self.next_token();
+            self.next_token();
+            let span = self.curr_token.span;
+            let target = self.parse_expression(Precedence::Conditional)?;
+            if !is_assign_target(&target) {
+                self.errors.push(diag_hint(
+                    codes::EXPECTED_IDENTIFIER,
+                    span,
+                    "a multiple assignment can only assign to variables, indexes and fields"
+                        .to_string(),
+                    "for example: arr[i], arr[j] = arr[j], arr[i]",
+                ));
+                return None;
+            }
+            targets.push(target);
+        }
+        if !matches!(
+            self.peek_token.token_type,
+            TokenType::Assign | TokenType::Walrus
+        ) {
+            self.expect_peek(TokenType::Assign)?;
+        }
+        self.next_token();
+        let token = self.curr_token.clone();
+        // `:=` declares new variables; an index or field already exists, so it
+        // means `=` there (as in `arr[i] := v`), but a plain name would be ambiguous.
+        if token.token_type == TokenType::Walrus
+            && let Some(Expression::Ident(name)) =
+                targets.iter().find(|t| matches!(t, Expression::Ident(_)))
+        {
+            self.errors.push(diag_hint(
+                codes::EXPECTED_IDENTIFIER,
+                name.token.span,
+                format!(
+                    "`:=` cannot declare `{}` while assigning to an index or field",
+                    name.value
+                ),
+                "assign them all with `=`, or declare the variable on its own line first",
+            ));
+            return None;
+        }
+        self.next_token();
+        let mut values = vec![self.parse_expression(Precedence::Lowest)?];
+        while self.peek_token.token_type == TokenType::Comma {
+            self.next_token();
+            self.next_token();
+            values.push(self.parse_expression(Precedence::Lowest)?);
+        }
+        Some(Statement::MultiAssign {
+            token,
+            targets,
+            values,
+        })
+    }
+
     fn parse_typed_let_statement(&mut self) -> Option<Statement> {
         let name_token = self.curr_token.clone();
         let name = Identifier {
@@ -958,6 +1040,13 @@ impl Parser {
 
     fn parse_expression_statement(&mut self) -> Option<Statement> {
         let expr = self.parse_expression(Precedence::Conditional)?;
+
+        if self.peek_token.token_type == TokenType::Comma
+            && is_assign_target(&expr)
+            && self.assignment_ends_line()
+        {
+            return self.parse_multi_assign(expr);
+        }
 
         if let Expression::DotAccess { token, left, field } = &expr
             && self.peek_token.token_type == TokenType::Assign
@@ -3622,6 +3711,14 @@ fn foreign_keyword(word: &str) -> Option<&'static str> {
 }
 
 /// The arithmetic operator a compound-assignment token applies (`+=` -> `+`).
+/// Whether `expr` can be written to: a variable, an index or a field.
+fn is_assign_target(expr: &Expression) -> bool {
+    matches!(
+        expr,
+        Expression::Ident(_) | Expression::Index { .. } | Expression::DotAccess { .. }
+    )
+}
+
 fn compound_operator(token_type: &TokenType) -> Option<&'static str> {
     match token_type {
         TokenType::PlusAssign => Some("+"),

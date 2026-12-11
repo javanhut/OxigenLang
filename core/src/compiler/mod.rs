@@ -18,6 +18,27 @@ fn unwrap_grouped(expr: &Expression) -> &Expression {
     }
 }
 
+/// Whether evaluating `expr` only reads: no call, so no code runs that could
+/// write anything or print. Operators never call user code.
+fn only_reads(expr: &Expression) -> bool {
+    match expr {
+        Expression::Int { .. }
+        | Expression::Float { .. }
+        | Expression::Str { .. }
+        | Expression::Char { .. }
+        | Expression::Boolean { .. }
+        | Expression::NoneExpr { .. }
+        | Expression::Ident(_) => true,
+        Expression::Grouped(inner) | Expression::Prefix { right: inner, .. } => only_reads(inner),
+        Expression::DotAccess { left, .. } => only_reads(left),
+        Expression::Index { left, index, .. }
+        | Expression::Infix {
+            left, right: index, ..
+        } => only_reads(left) && only_reads(index),
+        _ => false,
+    }
+}
+
 /// Compile-time literal fold for walrus init RHS expressions. Recursively
 /// evaluates pure-literal expression trees (Int / Float / Bool / None /
 /// Char / Str leaves combined via Prefix / Infix / Grouped) and returns
@@ -180,6 +201,8 @@ const CHOOSE_SUBJECT: &str = "\u{0}choose";
 const POSTFIX_OBJECT: &str = "\u{0}postfix_object";
 const POSTFIX_INDEX: &str = "\u{0}postfix_index";
 const POSTFIX_OLD: &str = "\u{0}postfix_old";
+/// Prefix of the locals holding a multiple assignment's values (`\0multi0`, `\0multi1`, ...).
+const MULTI_VALUE: &str = "\u{0}multi";
 
 /// What a non-identifier `++`/`--` writes back to.
 #[derive(Clone, Copy)]
@@ -1361,6 +1384,7 @@ impl Compiler {
             Statement::Unpack { names, .. } => {
                 names.first().map_or(0, |n| n.token.span.line() as u32)
             }
+            Statement::MultiAssign { targets, .. } => Self::expr_line(&targets[0]),
             Statement::Skip { token } | Statement::Stop { token } => token.span.line() as u32,
         }
     }
@@ -1445,6 +1469,7 @@ impl Compiler {
             Statement::Unpack { names, .. } => {
                 names.first().map_or(0, |n| n.token.span.column() as u32)
             }
+            Statement::MultiAssign { token, .. } => token.span.column() as u32,
             Statement::Skip { token } | Statement::Stop { token } => token.span.line() as u32,
         }
     }
@@ -1493,6 +1518,7 @@ impl Compiler {
                 | Statement::IndexAssign { object: expr, .. }
                 | Statement::DotAssign { object: expr, .. }
                 | Statement::CompoundAssign { target: expr, .. } => Self::expr_start_column(expr),
+                Statement::MultiAssign { targets, .. } => Self::expr_start_column(&targets[0]),
                 _ => Self::stmt_column(stmt),
             },
             vars,
@@ -2270,6 +2296,12 @@ impl Compiler {
                 self.release_temps(2);
                 self.emit_op(OpCode::IndexAssign, line);
             }
+
+            Statement::MultiAssign {
+                token,
+                targets,
+                values,
+            } => self.compile_multi_assign(token, targets, values, line),
 
             Statement::Lock {
                 name,
@@ -3405,6 +3437,86 @@ impl Compiler {
         }
     }
 
+    /// `a[i], a[j] = a[j], a[i]`. Each value goes into a hidden local first, then
+    /// each target is assigned from its local, left to right, as the matching
+    /// single assignment would be (same checks, same opcodes). Nothing is written
+    /// until every value is computed, so the targets can swap. One value with
+    /// several targets is unpacked.
+    ///
+    /// The first value needs no local when it and the first target only read:
+    /// nothing has been written before the first assignment, so computing it
+    /// there gives the same result. A swap then compiles exactly like
+    /// `tmp := a[i]; a[i] = a[j]; a[j] = tmp`.
+    fn compile_multi_assign(
+        &mut self,
+        token: &Token,
+        targets: &[Expression],
+        values: &[Expression],
+        line: u32,
+    ) {
+        let n = targets.len();
+        if values.len() != n && values.len() != 1 {
+            self.report(
+                Diagnostic::error(
+                    codes::COMPILE_ERROR,
+                    token.span,
+                    format!("expected {} values, got {}", n, values.len()),
+                )
+                .help("give one value per target, or one array or tuple to unpack"),
+            );
+            return;
+        }
+        self.begin_scope();
+        let names: Vec<String> = (0..n).map(|i| format!("{MULTI_VALUE}{i}")).collect();
+        let first_inline = values.len() == n && only_reads(&values[0]) && only_reads(&targets[0]);
+        if values.len() == n {
+            let skip = usize::from(first_inline);
+            for (value, name) in values.iter().zip(&names).skip(skip) {
+                self.compile_expression(value);
+                self.add_local(name, BindingKind::Mutable, None);
+            }
+        } else {
+            self.compile_expression(&values[0]);
+            let count = self.count_u8(n, line);
+            self.emit_op_u8(OpCode::Unpack, count, line);
+            for name in &names {
+                self.add_local(name, BindingKind::Mutable, None);
+            }
+        }
+        for (i, (target, name)) in targets.iter().zip(names).enumerate() {
+            let value = if i == 0 && first_inline {
+                values[0].clone()
+            } else {
+                Expression::Ident(Identifier {
+                    token: token.clone(),
+                    value: name,
+                })
+            };
+            let assign = match target {
+                Expression::Ident(name) => Statement::Assign {
+                    name: name.clone(),
+                    value,
+                },
+                Expression::Index { token, left, index } => Statement::IndexAssign {
+                    token: token.clone(),
+                    object: (**left).clone(),
+                    index: (**index).clone(),
+                    value,
+                },
+                Expression::DotAccess { token, left, field } => Statement::DotAssign {
+                    token: token.clone(),
+                    object: (**left).clone(),
+                    field: field.clone(),
+                    value,
+                },
+                _ => unreachable!("the parser only accepts variables, indexes and fields"),
+            };
+            // `_inner`: these are parts of one statement, not statements of their own.
+            self.compile_statement_inner(&assign, line);
+        }
+        self.end_scope(line);
+    }
+
     /// Define a local/global for unpack. For "_", still occupies the stack slot
     /// via add_local.
     fn compile_unpack_define(&mut self, name: &crate::ast::Identifier, line: u32) {
@@ -4146,5 +4258,79 @@ fn literal_int(expr: &Expression) -> Option<i64> {
             operator, right, ..
         } if operator == "-" => literal_int(right).and_then(i64::checked_neg),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    /// The opcodes of the function `f` that `source` defines.
+    fn opcodes_of_f(source: &str) -> Vec<OpCode> {
+        let mut parser = Parser::new(Lexer::new(source), source);
+        let program = parser.parse_program();
+        assert!(parser.errors().is_empty(), "{}", parser.format_errors());
+        let script = Compiler::new().compile(&program).expect("compiles");
+        let f = script
+            .chunk
+            .constants
+            .iter()
+            .find_map(|c| {
+                c.as_closure()
+                    .filter(|c| c.function.name.as_deref() == Some("f"))
+            })
+            .expect("defines f");
+        let chunk = &f.function.chunk;
+        let mut ops = Vec::new();
+        let mut ip = 0;
+        while ip < chunk.code.len() {
+            ops.push(OpCode::from_byte(chunk.code[ip]).unwrap());
+            ip += chunk.instruction_len(ip).unwrap();
+        }
+        ops
+    }
+
+    /// A swap is the manual three-line swap's reads and writes, through hidden
+    /// locals: nothing is allocated (no array or tuple built and unpacked).
+    #[test]
+    fn a_swap_allocates_nothing() {
+        let swap = opcodes_of_f("fun f(a, i, j) {\n    a[i], a[j] = a[j], a[i]\n    None\n}\n");
+        let manual = opcodes_of_f(
+            "fun f(a, i, j) {\n    tmp := a[i]\n    a[i] = a[j]\n    a[j] = tmp\n    None\n}\n",
+        );
+        let count = |ops: &[OpCode], op: OpCode| ops.iter().filter(|o| **o == op).count();
+        for op in [OpCode::BuildArray, OpCode::BuildTuple, OpCode::Unpack] {
+            assert_eq!(count(&swap, op), 0, "{op:?} in {swap:?}");
+        }
+        for op in [OpCode::Index, OpCode::IndexAssign] {
+            assert_eq!(count(&swap, op), count(&manual, op), "{op:?}");
+        }
+    }
+
+    /// In a block (a loop body, say), a swap of plain reads runs the manual
+    /// swap's instructions. Only where its temporary is popped differs: at the
+    /// end of the statement rather than the end of the block.
+    #[test]
+    fn a_swap_compiles_like_the_manual_one() {
+        let wrap = |body: &str| {
+            format!(
+                "fun f(a, i, j) {{\n    repeat when i < j {{\n{body}\n        i = j\n    }}\n    None\n}}\n"
+            )
+        };
+        let sorted = |mut ops: Vec<OpCode>| {
+            ops.sort_by_key(|o| *o as u8);
+            ops
+        };
+        let swap = opcodes_of_f(&wrap("        a[i], a[j] = a[j], a[i]"));
+        let manual = opcodes_of_f(&wrap(
+            "        tmp := a[i]\n        a[i] = a[j]\n        a[j] = tmp",
+        ));
+        assert_eq!(sorted(swap.clone()), sorted(manual));
+        // A call among the values keeps each in a local: the call runs before any write.
+        let called = opcodes_of_f(&wrap("        a[i], a[j] = g(a), a[i]"));
+        let pops = |ops: &[OpCode]| ops.iter().filter(|o| **o == OpCode::Pop).count();
+        assert_eq!(pops(&called), pops(&swap) + 1, "{called:?}");
     }
 }

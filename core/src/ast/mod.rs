@@ -205,6 +205,15 @@ pub enum Statement {
         index: Expression,
         value: Expression,
     },
+    /// `a[i], a[j] = a[j], a[i]`: assigns several targets at once, at least one
+    /// of them an index or a field (all-variable forms are `Unpack`). Every value
+    /// is evaluated before any target is written, so it swaps. One value with
+    /// several targets unpacks that array or tuple. `token` is the `=` (or `:=`).
+    MultiAssign {
+        token: Token,
+        targets: Vec<Expression>,
+        values: Vec<Expression>,
+    },
     /// `lock name = value` / `lock name <type> = value`: a binding that can
     /// never change, to a deep read-only copy of `value`.
     Lock {

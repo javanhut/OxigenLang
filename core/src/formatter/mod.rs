@@ -688,6 +688,24 @@ impl Formatter {
                 self.push("] = ");
                 self.format_tail_expression(value);
             }
+            Statement::MultiAssign {
+                targets, values, ..
+            } => {
+                for (i, target) in targets.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    self.format_expression(target);
+                }
+                // `:=` on indexes and fields means `=`, as in `arr[i] := v`.
+                self.push(" = ");
+                for (i, value) in values.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    self.format_expression(value);
+                }
+            }
             Statement::Lock {
                 name,
                 type_ann,
@@ -1409,6 +1427,9 @@ fn stmt_span(stmt: &Statement) -> Option<Span> {
         | Statement::Test { token, .. } => Some(token.span),
         Statement::DotAssign { token, object, .. } => expr_span(object).or(Some(token.span)),
         Statement::IndexAssign { token, object, .. } => expr_span(object).or(Some(token.span)),
+        Statement::MultiAssign { token, targets, .. } => {
+            expr_span(&targets[0]).or(Some(token.span))
+        }
         Statement::CompoundAssign { token, target, .. } => expr_span(target).or(Some(token.span)),
         Statement::Lock { token, .. } => Some(token.span),
     }
