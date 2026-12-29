@@ -1,6 +1,6 @@
 use crate::ast::{
-    ChooseArm, Expression, Identifier, ModulePath, OptionArm, Program, Statement, StringInterpPart,
-    TypeAnnotation, TypedParam,
+    ChooseArm, Contract, Expression, Identifier, ModulePath, OptionArm, Program, Statement,
+    StringInterpPart, TypeAnnotation, TypedParam,
 };
 use crate::lexer::Lexer;
 use crate::token::{Span, Token, TokenType};
@@ -57,7 +57,7 @@ type PrefixParseFn = fn(&mut Parser) -> Option<Expression>;
 type InfixParseFn = fn(&mut Parser, Expression) -> Option<Expression>;
 
 use crate::diagnostics::registry as codes;
-use crate::diagnostics::{Code, SourceFile, render};
+use crate::diagnostics::{Applicability, Code, Edit, SourceFile, render};
 pub use crate::diagnostics::{Diagnostic, Severity};
 
 /// Builds a parser diagnostic. Every call site names a code.
@@ -555,15 +555,25 @@ impl Parser {
             && let Some(instead) = foreign_keyword(&self.curr_token.literal)
         {
             let word = self.curr_token.literal.clone();
-            self.errors.push(
-                diag(
-                    codes::UNEXPECTED_TOKEN,
-                    self.curr_token.span,
-                    format!("`{word}` is not an Oxigen keyword"),
-                )
-                .label("read as a variable name, so the next word starts a second statement")
-                .help(instead),
-            );
+            let span = self.curr_token.span;
+            let mut d = diag(
+                codes::UNEXPECTED_TOKEN,
+                span,
+                format!("`{word}` is not an Oxigen keyword"),
+            )
+            .label("read as a variable name, so the next word starts a second statement")
+            .help(instead);
+            if word == "return" {
+                d = d.suggest(
+                    "write `give`",
+                    vec![Edit {
+                        span,
+                        replacement: "give".to_string(),
+                    }],
+                    Applicability::MachineApplicable,
+                );
+            }
+            self.errors.push(d);
             return;
         }
         self.errors.push(
@@ -1730,6 +1740,7 @@ impl Parser {
         self.expect_peek(TokenType::LParen)?;
         let parameters = self.parse_function_parameters()?;
         let return_type = self.parse_return_type()?;
+        let contracts = self.parse_contracts()?;
 
         self.expect_peek(TokenType::LBrace)?;
         let body = self.parse_block()?;
@@ -1738,6 +1749,7 @@ impl Parser {
             token,
             parameters,
             return_type,
+            contracts,
             body,
         })
     }
@@ -1830,6 +1842,47 @@ impl Parser {
         Some(Some(self.parse_type_annotation()?))
     }
 
+    /// The `requires` and `ensures` clauses after a signature, each on the same
+    /// line or its own. They are keywords only here.
+    fn parse_contracts(&mut self) -> Option<Vec<Contract>> {
+        let mut contracts = Vec::new();
+        loop {
+            let mut newlines = 0;
+            while self.peek_nth(newlines).token_type == TokenType::Newline {
+                newlines += 1;
+            }
+            let next = self.peek_nth(newlines);
+            let ensures = next.literal == "ensures";
+            let clause =
+                next.token_type == TokenType::Ident && (ensures || next.literal == "requires");
+            let body = next.token_type == TokenType::LBrace && !contracts.is_empty();
+            if clause || body {
+                for _ in 0..newlines {
+                    self.next_token();
+                }
+            }
+            if !clause {
+                return Some(contracts);
+            }
+            self.next_token();
+            let token = self.curr_token.clone();
+            self.next_token();
+            let from = self.curr_token.span.start.offset;
+            let condition = self.parse_block_header()?;
+            let to = self.curr_token.span.end.offset;
+            let text = match self.source.get(from..to) {
+                Some(text) => text,
+                None => "its condition",
+            };
+            contracts.push(Contract {
+                token,
+                ensures,
+                condition,
+                text: text.split_whitespace().collect::<Vec<_>>().join(" "),
+            });
+        }
+    }
+
     /// Parse a single function parameter: `name`, `name? <type>`, `name <type> = default`
     fn parse_single_param(&mut self, seen_optional: &mut bool) -> Option<TypedParam> {
         let ident = Identifier {
@@ -1897,6 +1950,7 @@ impl Parser {
         self.expect_peek(TokenType::LParen)?;
         let parameters = self.parse_function_parameters()?;
         let return_type = self.parse_return_type()?;
+        let contracts = self.parse_contracts()?;
 
         self.expect_peek(TokenType::LBrace)?;
         let body = self.parse_block()?;
@@ -1907,6 +1961,7 @@ impl Parser {
                 token: fun_token,
                 parameters,
                 return_type,
+                contracts,
                 body,
             },
         })
@@ -3278,6 +3333,7 @@ impl Parser {
             self.expect_peek(TokenType::LParen)?;
             let parameters = self.parse_function_parameters()?;
             let return_type = self.parse_return_type()?;
+            let contracts = self.parse_contracts()?;
 
             self.expect_peek(TokenType::LBrace)?;
             let body = self.parse_block()?;
@@ -3286,6 +3342,7 @@ impl Parser {
                 token: fun_token,
                 parameters,
                 return_type,
+                contracts,
                 body,
             };
 

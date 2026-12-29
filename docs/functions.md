@@ -177,6 +177,41 @@ greet(unknown="Bob")
 // error: unknown parameter name: 'unknown'
 ```
 
+## Contracts
+
+`requires` states what a function needs from its caller, and `ensures` what it
+promises about its `result`. Write them after the signature, on the same line or
+their own:
+
+```oxi
+fun withdraw(balance <int>, amount <int>) <int>
+    requires amount <= balance
+    ensures result >= 0
+{
+    balance - amount
+}
+
+withdraw(10, 3)      // 7
+withdraw(10, 50)     // error[E0042]: `withdraw` requires amount <= balance
+```
+
+- Each condition is any expression. A function can have several of each clause.
+- `requires` runs before the body, after defaults are filled in. `ensures` runs
+  before every return, `give` included, and sees the parameters as they are then.
+- In a method, conditions can use the struct's fields.
+- A broken contract is an ordinary runtime error, so `guard` can catch it.
+- `requires`, `ensures` and `result` are ordinary names everywhere else.
+
+With `#[indent]`, the colon goes after the last clause, and the body is indented
+like the clauses:
+
+```oxi
+#[indent]
+fun half(n <int>) <int>
+    requires n % 2 == 0:
+    n / 2
+```
+
 ## Return Values
 
 Oxigen has no `return` keyword. A function returns the value of its last

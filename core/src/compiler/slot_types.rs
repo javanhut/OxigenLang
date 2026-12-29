@@ -1507,7 +1507,7 @@ fn transfer(
             next.stack.push(SlotType::Value);
         }
         OpCode::PushHandler | OpCode::PopHandler | OpCode::CheckType | OpCode::SetLocalLocked => {}
-        OpCode::CheckReturn => {}
+        OpCode::CheckReturn | OpCode::CheckContract => {}
     }
 
     (next, terminates, targets)

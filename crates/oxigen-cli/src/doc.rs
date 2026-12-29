@@ -8,6 +8,8 @@
 //! oxigen doc exec_argv        every function with that name, anywhere
 //! ```
 
+use oxigen_core::diagnostics::suggest::nearest;
+
 macro_rules! pages {
     ($($name:literal),* $(,)?) => {
         &[$(($name, include_str!(concat!("../../../docs/stdlib/", $name, ".md")))),*]
@@ -41,6 +43,68 @@ const MODULES: &[(&str, &str)] = pages!(
     "time",
     "toml",
 );
+
+/// The language guides, for `oxigen guide <topic>`.
+const TOPICS: &[(&str, &str)] = &[
+    ("syntax", include_str!("../../../docs/syntax.md")),
+    ("variables", include_str!("../../../docs/variables.md")),
+    ("data_types", include_str!("../../../docs/data_types.md")),
+    ("type_system", include_str!("../../../docs/type_system.md")),
+    ("functions", include_str!("../../../docs/functions.md")),
+    (
+        "control_flow",
+        include_str!("../../../docs/control_flow.md"),
+    ),
+    (
+        "pattern_matching",
+        include_str!("../../../docs/pattern_matching.md"),
+    ),
+    ("structs", include_str!("../../../docs/structs.md")),
+    ("enums", include_str!("../../../docs/enums.md")),
+    ("operators", include_str!("../../../docs/operators.md")),
+    ("angle_forms", include_str!("../../../docs/angle_forms.md")),
+    ("imports", include_str!("../../../docs/imports.md")),
+    ("concurrency", include_str!("../../../docs/concurrency.md")),
+    ("testing", include_str!("../../../docs/testing.md")),
+    ("conventions", include_str!("../../../docs/conventions.md")),
+];
+
+const GUIDE: &str = include_str!("../../../docs/guide.md");
+
+/// " (did you mean `x`?)", or nothing when no candidate is close.
+fn hint<'a>(wanted: &str, candidates: impl IntoIterator<Item = &'a str>) -> String {
+    match nearest(wanted, candidates) {
+        Some(name) => format!(" (did you mean `{name}`?)"),
+        None => String::new(),
+    }
+}
+
+/// The names a page's headings document: `split` from `` ### `split(s, delim)` ``.
+fn documented(page: &str) -> impl Iterator<Item = &str> {
+    page.lines()
+        .filter(|l| heading_level(l).is_some_and(|n| n > 1))
+        .flat_map(|l| l.split('`').skip(1).step_by(2))
+        .map(|code| code.split('(').next().unwrap_or(code))
+        .map(|name| name.rsplit('.').next().unwrap_or(name))
+}
+
+/// The text for `oxigen guide [topic]`: the one-page guide, or a topic's page.
+pub fn guide(topic: Option<&str>) -> Result<String, String> {
+    let names = || TOPICS.iter().map(|(n, _)| *n);
+    let Some(topic) = topic else {
+        let topics = names().collect::<Vec<_>>().join(", ");
+        return Ok(format!("{GUIDE}\nTopics: {topics}"));
+    };
+    let wanted = topic.replace('-', "_");
+    match TOPICS.iter().find(|(n, _)| *n == wanted) {
+        Some((_, page)) => Ok(page.trim_end().to_string()),
+        None => Err(format!(
+            "no guide named `{topic}`{}; topics: {}",
+            hint(&wanted, names()),
+            names().collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
 
 const BUILTINS: &str = include_str!("../../../docs/builtins.md");
 
@@ -116,13 +180,15 @@ pub fn lookup(topic: Option<&str>) -> Result<String, String> {
     if let Some((module, name)) = topic.split_once('.') {
         let Some((_, page)) = MODULES.iter().find(|(n, _)| *n == module) else {
             return Err(format!(
-                "no module named `{module}`; run `oxigen doc` for the list"
+                "no module named `{module}`{}; run `oxigen doc` for the list",
+                hint(module, MODULES.iter().map(|(n, _)| *n))
             ));
         };
         let found = sections(page, name);
         if found.is_empty() {
             return Err(format!(
-                "`{module}` has no `{name}`; run `oxigen doc {module}` for its functions"
+                "`{module}` has no `{name}`{}; run `oxigen doc {module}` for its functions",
+                hint(name, documented(page))
             ));
         }
         return Ok(found.join("\n\n"));
@@ -140,7 +206,16 @@ pub fn lookup(topic: Option<&str>) -> Result<String, String> {
     }
     if found.is_empty() {
         return Err(format!(
-            "nothing named `{topic}`; run `oxigen doc` for the modules"
+            "nothing named `{topic}`{}; run `oxigen doc` for the modules, or `oxigen guide` \
+             for the language",
+            hint(
+                topic,
+                MODULES
+                    .iter()
+                    .map(|(n, _)| *n)
+                    .chain(documented(BUILTINS))
+                    .chain(MODULES.iter().flat_map(|(_, page)| documented(page)))
+            )
         ));
     }
     Ok(found.join("\n\n"))
@@ -162,5 +237,25 @@ mod tests {
         assert!(lookup(Some("io")).unwrap().starts_with("# io"));
         assert!(lookup(Some("io.nope")).is_err());
         assert!(lookup(None).unwrap().contains("channel"));
+    }
+
+    #[test]
+    fn a_misspelled_name_gets_a_suggestion() {
+        for (topic, want) in [
+            ("strings.splt", "split"),
+            ("strngs", "strings"),
+            ("prinln", "println"),
+        ] {
+            let err = lookup(Some(topic)).unwrap_err();
+            assert!(err.contains(&format!("did you mean `{want}`?")), "{err}");
+        }
+    }
+
+    #[test]
+    fn guides_are_found_by_topic() {
+        assert!(guide(None).unwrap().contains("Oxigen in one page"));
+        assert!(guide(Some("control_flow")).unwrap().contains("option"));
+        assert!(guide(Some("pattern-matching")).is_ok());
+        assert!(guide(Some("strcts")).unwrap_err().contains("`structs`"));
     }
 }

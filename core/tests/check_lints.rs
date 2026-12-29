@@ -16,7 +16,7 @@ fn check(src: &str) -> Vec<Diagnostic> {
     );
     let mut builtins = std::collections::HashMap::new();
     oxigen_core::vm::builtins::register_builtins(&mut builtins);
-    Compiler::new().check(&program, &|n: &str| builtins.contains_key(n))
+    Compiler::new().check(&program, &builtins.into_keys().collect())
 }
 
 fn codes(src: &str) -> Vec<(&'static str, Severity)> {

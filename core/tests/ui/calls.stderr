@@ -1,0 +1,30 @@
+error[E0032]: this call to `area` is missing argument `height <int>`
+  --> calls.oxi:5:9
+  |
+3 | fun area(width <int>, height <int>) <int> { width * height }
+  |     ---- defined here
+  |
+5 | println(area(3))
+  |         ^^^^
+  = help: add what is missing
+  = note: run `oxigen explain E0032` for more information
+
+error[E0040]: argument `width` of `area` has the wrong type
+  --> calls.oxi:6:14
+  |
+3 | fun area(width <int>, height <int>) <int> { width * height }
+  |     ---- defined here
+  |
+6 | println(area("3", 4))
+  |              ^^^ expected <int>, got <str>
+  = note: run `oxigen explain E0040` for more information
+
+error[E0041]: module `math` has no member `sqroot`
+  --> calls.oxi:7:14
+  |
+7 | println(math.sqroot(16))
+  |              ^^^^^^
+  = help: did you mean `sqrt`?
+  |
+7 | println(math.sqrt(16))
+  = note: run `oxigen explain E0041` for more information

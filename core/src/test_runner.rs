@@ -130,6 +130,17 @@ pub fn run_vm_tests(
     source: &str,
     file_path: Option<PathBuf>,
 ) -> Vec<TestOutcome> {
+    run_matching_tests(program, source, file_path, None)
+}
+
+/// `run_vm_tests`, for only the tests whose name contains `only`.
+pub fn run_matching_tests(
+    program: &Program,
+    source: &str,
+    file_path: Option<PathBuf>,
+    only: Option<&str>,
+) -> Vec<TestOutcome> {
+    let wanted = |name: &str| only.is_none_or(|text| name.contains(text));
     let has_tests = program
         .statements
         .iter()
@@ -151,6 +162,9 @@ pub fn run_vm_tests(
             continue;
         };
         let test_name = eval_test_name(name, source, &file_path);
+        if !wanted(&test_name) {
+            continue;
+        }
 
         let mut statements = prelude.clone();
         statements.extend(body.iter().cloned());
@@ -174,8 +188,12 @@ pub fn run_vm_tests(
         }
     }
     for (name, where_) in nested {
+        let test_name = eval_test_name(name, source, &file_path);
+        if !wanted(&test_name) {
+            continue;
+        }
         outcomes.push(TestOutcome {
-            name: eval_test_name(name, source, &file_path),
+            name: test_name,
             passed: false,
             message: Some(format!(
                 "this `<test>` is inside {where_}, so it never runs — move it to the file's top level"
@@ -183,7 +201,7 @@ pub fn run_vm_tests(
         });
     }
 
-    if !has_tests && outcomes.is_empty() {
+    if !has_tests && outcomes.is_empty() && only.is_none() {
         let top = Program {
             statements: prelude,
             hidden: program.hidden.clone(),

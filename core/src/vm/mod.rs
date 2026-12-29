@@ -78,6 +78,47 @@ pub(crate) fn type_matches(expected: &str, actual: &str) -> bool {
     }
 }
 
+/// The file `introduce path_str` names in `importer`: a relative path beside the
+/// importer, else the standard library, else beside the importer.
+fn find_module(path_str: &str, importer: Option<&Path>, stdlib: &Path) -> Option<PathBuf> {
+    let beside = || {
+        let importer = importer?;
+        let dir = importer.parent().unwrap_or(importer);
+        Some(dir.join(path_str).with_extension("oxi")).filter(|p| p.exists())
+    };
+    let relative = path_str.starts_with("./") || path_str.starts_with("../");
+    relative
+        .then(beside)
+        .flatten()
+        .or_else(|| Some(stdlib.join(path_str).with_extension("oxi")).filter(|p| p.exists()))
+        .or_else(beside)
+}
+
+/// The source `introduce path_str` in `importer` would load, if it exists.
+pub fn module_source(path_str: &str, importer: &Path) -> Option<String> {
+    std::fs::read_to_string(find_module(path_str, Some(importer), &find_stdlib_path())?).ok()
+}
+
+/// "did you mean `x`?" when a candidate is close to `wanted`, else `hint`.
+fn suggest_or<'a>(
+    wanted: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+    hint: &str,
+) -> String {
+    match crate::diagnostics::suggest::nearest(wanted, candidates) {
+        Some(name) => format!("did you mean `{name}`?"),
+        None => hint.to_string(),
+    }
+}
+
+/// The names a module defines itself, for suggestions.
+fn module_names(m: &ObjModule) -> impl Iterator<Item = &str> {
+    m.globals
+        .iter()
+        .filter(|(name, v)| !matches!(v, Value::Builtin(_)) && !m.hidden.contains(*name))
+        .map(|(name, _)| name.as_str())
+}
+
 /// The common type for arithmetic on two different kinds of number, by the
 /// same rule `==` uses: `byte` or `uint` with `int` is `int`, `byte` with
 /// `uint` is `uint`, anything with `float` is `float`, and `byte` with `byte`
@@ -933,10 +974,7 @@ impl VM {
                 self.push(val);
                 Ok(())
             }
-            None => Err(self.runtime_error_hint(
-                &format!("undefined variable: {}", name),
-                "use `:=` to declare new variables",
-            )),
+            None => Err(self.undefined_error(name.as_ref(), "use `:=` to declare new variables")),
         }
     }
 
@@ -968,8 +1006,8 @@ impl VM {
             GlobalWrite::Declare => "declare",
         };
         match err {
-            GlobalError::Undefined => self.runtime_error_hint(
-                &format!("undefined variable: {}", name),
+            GlobalError::Undefined => self.undefined_error(
+                name.as_ref(),
                 "use `:=` to declare new variables, or `=` to reassign an existing typed variable",
             ),
             GlobalError::Locked => self.runtime_error_hint(
@@ -982,11 +1020,11 @@ impl VM {
                 "`=` binds immutably; declare it with `:=` to allow reassignment",
             ),
             GlobalError::Mismatch { expected, actual } => match write {
-                GlobalWrite::Assign => self.runtime_error_hint(
+                GlobalWrite::Assign => self.type_error_hint(
                     &format!("type mismatch: expected {}, got {}", expected, actual),
                     &format!("'{}' is locked to type {}", name, expected),
                 ),
-                GlobalWrite::Declare => self.runtime_error_hint(
+                GlobalWrite::Declare => self.type_error_hint(
                     &format!(
                         "type mismatch: '{}' is locked to {}, got {}",
                         name, expected, actual
@@ -1174,9 +1212,13 @@ impl VM {
                     )?;
                     assigned[idx] = true;
                 } else {
-                    return Err(self.runtime_error_hint(
+                    return Err(self.member_error_hint(
                         &format!("field '{}' not declared on {}", fname, struct_name_str),
-                        "check the struct definition for available fields",
+                        &suggest_or(
+                            fname.as_ref(),
+                            layout.slots.iter().map(|f| f.0.as_str()),
+                            "check the struct definition for available fields",
+                        ),
                     ));
                 }
             }
@@ -1265,7 +1307,7 @@ impl VM {
         match m.globals.get(member) {
             Some(Value::StructDef(def)) => Ok(Rc::clone(def)),
             Some(other) => Err(self.not_a_struct(name, other)),
-            None => Err(self.runtime_error_hint(
+            None => Err(self.member_error_hint(
                 &format!("module '{}' has no member '{}'", m.name, member),
                 "check the module's public API for available members",
             )),
@@ -1385,9 +1427,13 @@ impl VM {
                 if let Some(method) = method_val {
                     Ok(method)
                 } else {
-                    Err(self.runtime_error_hint(
+                    Err(self.member_error_hint(
                         &format!("field '{}' not found on {}", fname, inst.struct_name()),
-                        "check the struct definition for available fields and methods",
+                        &suggest_or(
+                            fname.as_ref(),
+                            inst.layout().slots.iter().map(|f| f.0.as_str()),
+                            "check the struct definition for available fields and methods",
+                        ),
                     ))
                 }
             }
@@ -1400,9 +1446,13 @@ impl VM {
                 }
                 match m.globals.get(fname.as_ref()) {
                     Some(val) => Ok(val.clone()),
-                    None => Err(self.runtime_error_hint(
+                    None => Err(self.member_error_hint(
                         &format!("module '{}' has no member '{}'", m.name, fname),
-                        "check the module's public API for available members",
+                        &suggest_or(
+                            fname.as_ref(),
+                            module_names(m),
+                            "check the module's public API for available members",
+                        ),
                     )),
                 }
             }
@@ -1459,8 +1509,10 @@ impl VM {
                                 "use EnumName.Variant { field: value } for struct variants",
                             )),
                     },
-                    None => Err(self
-                        .runtime_error(&format!("enum {} has no variant '{}'", def.name, fname))),
+                    None => {
+                        Err(self
+                            .member_error(&format!("enum {} has no variant '{}'", def.name, fname)))
+                    }
                 }
             }
             ValueRepr::EnumInstance(inst) => {
@@ -1610,9 +1662,13 @@ impl VM {
                     inst.set_field(idx, value);
                     Ok(())
                 } else {
-                    Err(self.runtime_error_hint(
+                    Err(self.member_error_hint(
                         &format!("field '{}' not declared on {}", fname, inst.struct_name()),
-                        "check the struct definition for available fields",
+                        &suggest_or(
+                            fname.as_ref(),
+                            inst.layout().slots.iter().map(|f| f.0.as_str()),
+                            "check the struct definition for available fields",
+                        ),
                     ))
                 }
             }
@@ -2191,7 +2247,7 @@ impl VM {
     #[cfg(feature = "jit")]
     pub(crate) fn error_in_jit_caller(&mut self, message: &str, hint: &str) -> VMError {
         let Some(callee) = self.jit_frame_pop_raw() else {
-            return self.runtime_error_hint(message, hint);
+            return self.type_error_hint(message, hint);
         };
         let jit_caller = self.jit_frame_top().map(|f| f.slot_offset);
         let interp_caller = self.frames.last().map(|f| f.slot_offset);
@@ -2202,7 +2258,7 @@ impl VM {
                 (Some(_), None) => true,
                 _ => false,
             });
-        let err = self.runtime_error_hint(message, hint);
+        let err = self.type_error_hint(message, hint);
         self.jit_executing.set(prev);
         let len = self.jit_frame_view.len;
         unsafe { self.jit_frame_view.ptr.add(len).write(callee) };
@@ -2305,7 +2361,7 @@ impl VM {
         {
             return Ok(Value::Float(n as f64));
         }
-        Err(self.runtime_error_hint(
+        Err(self.type_error_hint(
             &format!(
                 "type mismatch: field '{}' of {} is {}, got {}",
                 field,
@@ -2411,6 +2467,46 @@ impl VM {
             code,
             tag: None,
         }
+    }
+
+    fn type_error(&self, message: &str) -> VMError {
+        self.runtime_error_coded(crate::diagnostics::registry::TYPE_MISMATCH, message, None)
+    }
+
+    fn type_error_hint(&self, message: &str, hint: &str) -> VMError {
+        self.runtime_error_coded(
+            crate::diagnostics::registry::TYPE_MISMATCH,
+            message,
+            Some(hint),
+        )
+    }
+
+    fn member_error(&self, message: &str) -> VMError {
+        self.runtime_error_coded(crate::diagnostics::registry::UNKNOWN_MEMBER, message, None)
+    }
+
+    fn member_error_hint(&self, message: &str, hint: &str) -> VMError {
+        self.runtime_error_coded(
+            crate::diagnostics::registry::UNKNOWN_MEMBER,
+            message,
+            Some(hint),
+        )
+    }
+
+    /// A read or write of a name nothing defines, suggesting a close one.
+    #[cold]
+    fn undefined_error(&self, name: &str, hint: &str) -> VMError {
+        let module = self.active_module_globals();
+        let known = self.globals.iter().map(|(n, _)| n);
+        let hint = match &module {
+            Some(m) => suggest_or(name, known.chain(m.slots.iter().map(|(n, _)| n)), hint),
+            None => suggest_or(name, known, hint),
+        };
+        self.runtime_error_coded(
+            crate::diagnostics::registry::UNDEFINED_NAME,
+            &format!("undefined variable: {name}"),
+            Some(&hint),
+        )
     }
 
     pub(crate) fn runtime_error_hint(&self, message: &str, hint: &str) -> VMError {
@@ -2675,6 +2771,11 @@ impl VM {
                         self.check_type_lock(expected)?;
                     }
                 }
+                OpCode::CheckContract => {
+                    let idx = self.frames[frame_idx].read_u16();
+                    self.check_contract(idx)?;
+                }
+
                 OpCode::CheckReturn => {
                     let idx = self.frames[frame_idx].read_u16();
                     let expected = self.frames[frame_idx].read_constant(idx).clone();
@@ -3283,7 +3384,7 @@ impl VM {
                                 }
                             }
                             None => {
-                                return Err(self.runtime_error(&format!(
+                                return Err(self.member_error(&format!(
                                     "enum {} has no variant '{}'",
                                     def.name, vname
                                 )));
@@ -3345,7 +3446,7 @@ impl VM {
                                 }
                             }
                             None => {
-                                return Err(self.runtime_error(&format!(
+                                return Err(self.member_error(&format!(
                                     "enum {} has no variant '{}'",
                                     def.name, vname
                                 )));
@@ -3435,7 +3536,7 @@ impl VM {
                                 }
                             }
                             None => {
-                                return Err(self.runtime_error(&format!(
+                                return Err(self.member_error(&format!(
                                     "enum {} has no variant '{}'",
                                     def.name, vname
                                 )));
@@ -3490,10 +3591,66 @@ impl VM {
             return Ok(());
         }
         let actual = value.effective_type_name();
-        Err(self.runtime_error_hint(
+        Err(self.type_error_hint(
             &format!("type mismatch: expected {}, got {}", expected, actual),
             &format!("variable is locked to type {}", expected),
         ))
+    }
+
+    /// `CheckContract`: the condition on top of the stack (left in place)
+    /// against the clause it came from. For `ensures`, the returned value is
+    /// right below it.
+    pub(crate) fn check_contract(&self, clause: u16) -> Result<(), VMError> {
+        if self.peek(0).is_truthy() {
+            return Ok(());
+        }
+        Err(self.contract_error(clause))
+    }
+
+    #[cold]
+    fn contract_error(&self, clause: u16) -> VMError {
+        let clause = self.current_constant(clause).to_string();
+        let name = match self.current_function_name() {
+            Some(name) => format!("`{name}`"),
+            None => "this function".to_string(),
+        };
+        let shown = |v: &Value| {
+            let text = match v.repr() {
+                ValueRepr::String(s) => format!("{:?}", s.as_str()),
+                _ => v.to_string(),
+            };
+            match text.char_indices().nth(60) {
+                Some((end, _)) => format!("{}...", &text[..end]),
+                None => text,
+            }
+        };
+        let hint = if clause.starts_with("ensures") {
+            format!(
+                "{name} returned {}, breaking its own promise",
+                shown(self.peek(1))
+            )
+        } else {
+            let base = self.current_slot_offset() + 1;
+            let closure = self.active_closure();
+            let given: Vec<String> = closure
+                .function
+                .params
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.name != "self")
+                .map(|(i, p)| format!("{} = {}", p.name, shown(self.stack_slot(base + i))))
+                .collect();
+            if given.is_empty() {
+                "it was called when this does not hold".to_string()
+            } else {
+                format!("it was called with {}", given.join(", "))
+            }
+        };
+        self.runtime_error_coded(
+            crate::diagnostics::registry::CONTRACT_BROKEN,
+            &format!("{name} {clause}"),
+            Some(&hint),
+        )
     }
 
     /// `CheckReturn`: the value on top of the stack (left in place) against
@@ -3510,7 +3667,7 @@ impl VM {
             Some(name) => format!("'{}'", name),
             None => "anonymous function".to_string(),
         };
-        Err(self.runtime_error_hint(
+        Err(self.type_error_hint(
             &format!(
                 "return type mismatch in {}: expected {}, got {}",
                 subject, expected, actual
@@ -3594,7 +3751,7 @@ impl VM {
             _ if let Some((a, b)) = promote_numeric(&a, &b) => self.binary_add(a, b),
             _ => match vector::arithmetic(&a, &b, '+') {
                 Some(result) => result.map_err(|message| self.runtime_error(&message)),
-                None => Err(self.runtime_error_hint(
+                None => Err(self.type_error_hint(
                     &format!("type mismatch: {} + {}", a.type_name(), b.type_name()),
                     "operands must be the same type for this operator",
                 )),
@@ -3626,7 +3783,7 @@ impl VM {
             _ if let Some((a, b)) = promote_numeric(&a, &b) => self.binary_sub(a, b),
             _ => match vector::arithmetic(&a, &b, '-') {
                 Some(result) => result.map_err(|message| self.runtime_error(&message)),
-                None => Err(self.runtime_error_hint(
+                None => Err(self.type_error_hint(
                     &format!("type mismatch: {} - {}", a.type_name(), b.type_name()),
                     "operands must be the same type for this operator",
                 )),
@@ -3648,7 +3805,7 @@ impl VM {
             _ if let Some((a, b)) = promote_numeric(&a, &b) => self.binary_mul(a, b),
             _ => match vector::arithmetic(&a, &b, '*') {
                 Some(result) => result.map_err(|message| self.runtime_error(&message)),
-                None => Err(self.runtime_error_hint(
+                None => Err(self.type_error_hint(
                     &format!("type mismatch: {} * {}", a.type_name(), b.type_name()),
                     "operands must be the same type for this operator",
                 )),
@@ -3723,7 +3880,7 @@ impl VM {
             _ if let Some((a, b)) = promote_numeric(&a, &b) => self.binary_div(a, b),
             _ => match vector::arithmetic(&a, &b, '/') {
                 Some(result) => result.map_err(|message| self.runtime_error(&message)),
-                None => Err(self.runtime_error_hint(
+                None => Err(self.type_error_hint(
                     &format!("type mismatch: {} / {}", a.type_name(), b.type_name()),
                     "operands must be the same type for this operator",
                 )),
@@ -3772,7 +3929,7 @@ impl VM {
                 }
             }
             _ if let Some((a, b)) = promote_numeric(&a, &b) => self.binary_mod(a, b),
-            _ => Err(self.runtime_error_hint(
+            _ => Err(self.type_error_hint(
                 &format!("type mismatch: {} % {}", a.type_name(), b.type_name()),
                 "operands must be the same type for this operator",
             )),
@@ -4124,7 +4281,7 @@ impl VM {
                 let method = self
                     .find_method_on_def(&inst.def, method_name)
                     .ok_or_else(|| {
-                        self.runtime_error_hint(
+                        self.member_error_hint(
                             &format!(
                                 "method '{}' not found on {}",
                                 method_name,
@@ -4147,7 +4304,7 @@ impl VM {
                     );
                 }
 
-                Err(self.runtime_error_hint(
+                Err(self.member_error_hint(
                     &format!(
                         "method '{}' not found on {}",
                         method_name,
@@ -4172,7 +4329,7 @@ impl VM {
                     self.stack_insert(instance_idx + 1, instance)?;
                     return self.call_value(arg_count + 1, named_args);
                 }
-                Err(self.runtime_error_hint(
+                Err(self.member_error_hint(
                     &format!(
                         "method '{}' not found on {}",
                         method_name,
@@ -4200,9 +4357,13 @@ impl VM {
                     }
                     return self.call_value(arg_count, named_args);
                 }
-                Err(self.runtime_error_hint(
+                Err(self.member_error_hint(
                     &format!("module '{}' has no function '{}'", m.name, method_name),
-                    "check the module's public API for available functions",
+                    &suggest_or(
+                        method_name,
+                        module_names(m),
+                        "check the module's public API for available functions",
+                    ),
                 ))
             }
             ValueRepr::EnumDef(def) => {
@@ -4246,7 +4407,7 @@ impl VM {
                                 "use EnumName.Variant { field: value }",
                             )),
                     },
-                    None => Err(self.runtime_error(&format!(
+                    None => Err(self.member_error(&format!(
                         "enum {} has no variant '{}'",
                         def.name, method_name
                     ))),
@@ -4345,7 +4506,7 @@ impl VM {
                     continue;
                 }
             }
-            return Err(self.runtime_error_hint(
+            return Err(self.member_error_hint(
                 &format!("method '{}' not found on {}", method_name, struct_name),
                 "check the struct definition and its parent for available methods",
             ));
@@ -4372,7 +4533,7 @@ impl VM {
             }
             if !val.effective_type_is(expected_ty) && !type_matches(expected_ty, val.type_name()) {
                 let actual = val.effective_type_name();
-                return Err(self.runtime_error_hint(
+                return Err(self.type_error_hint(
                     &format!(
                         "type mismatch for parameter '{}': expected {}, got {}",
                         param.name, expected_ty, actual
@@ -5158,39 +5319,16 @@ impl VM {
     }
 
     fn resolve_module_path(&self, path_str: &str) -> Result<PathBuf, VMError> {
-        if (path_str.starts_with("./") || path_str.starts_with("../"))
-            && let Some(current) = &self.current_file
-        {
-            let base = current.parent().unwrap_or(current);
-            let resolved = base.join(path_str).with_extension("oxi");
-            if resolved.exists() {
-                return resolved
-                    .canonicalize()
-                    .map_err(|e| self.runtime_error(&format!("cannot resolve path: {}", e)));
-            }
-        }
-
-        let stdlib = self.stdlib_path.join(path_str).with_extension("oxi");
-        if stdlib.exists() {
-            return stdlib
-                .canonicalize()
-                .map_err(|e| self.runtime_error(&format!("cannot resolve stdlib path: {}", e)));
-        }
-
-        if let Some(current) = &self.current_file {
-            let base = current.parent().unwrap_or(current);
-            let resolved = base.join(path_str).with_extension("oxi");
-            if resolved.exists() {
-                return resolved
-                    .canonicalize()
-                    .map_err(|e| self.runtime_error(&format!("cannot resolve path: {}", e)));
-            }
-        }
-
-        Err(self.runtime_error_hint(
-            &format!("module not found: {}", path_str),
-            "check that the module file exists and the path is correct",
-        ))
+        let Some(found) = find_module(path_str, self.current_file.as_deref(), &self.stdlib_path)
+        else {
+            return Err(self.runtime_error_hint(
+                &format!("module not found: {}", path_str),
+                "check that the module file exists and the path is correct",
+            ));
+        };
+        found
+            .canonicalize()
+            .map_err(|e| self.runtime_error(&format!("cannot resolve path: {}", e)))
     }
 
     /// Implements `<type<T>>(value)`, the angle-bracket type wrap form.
@@ -5250,7 +5388,7 @@ impl VM {
                     return Ok(converted);
                 }
             }
-            return Err(self.runtime_error(&format!("cannot convert {} to {}", actual, target)));
+            return Err(self.type_error(&format!("cannot convert {} to {}", actual, target)));
         }
 
         match target {
@@ -5263,8 +5401,7 @@ impl VM {
                         tag: tag.map(|t| t.into()),
                     })))
                 } else {
-                    Err(self
-                        .runtime_error(&format!("cannot convert {} to ERROR", value.type_name())))
+                    Err(self.type_error(&format!("cannot convert {} to ERROR", value.type_name())))
                 }
             }
             t if t.starts_with("ERROR<") && t.ends_with('>') => {
@@ -5276,18 +5413,14 @@ impl VM {
                             tag: Some(rc_str(wanted_tag)),
                         })))
                     } else {
-                        Err(self.runtime_error(&format!(
+                        Err(self.type_error(&format!(
                             "cannot convert ERROR<{}> to ERROR<{}>",
                             tag.unwrap_or_default(),
                             wanted_tag
                         )))
                     }
                 } else {
-                    Err(self.runtime_error(&format!(
-                        "cannot convert {} to {}",
-                        value.type_name(),
-                        t
-                    )))
+                    Err(self.type_error(&format!("cannot convert {} to {}", value.type_name(), t)))
                 }
             }
             _ => self.convert_to_type(&value, target),
@@ -5310,13 +5443,10 @@ impl VM {
     fn convert_to_type(&self, value: &Value, target: &str) -> Result<Value, VMError> {
         match target {
             "GENERIC" => Ok(value.clone()),
-            "NONE" => {
-                match value.repr() {
-                    ValueRepr::None => Ok(Value::None),
-                    _ => Err(self
-                        .runtime_error(&format!("cannot convert {} to NONE", value.type_name()))),
-                }
-            }
+            "NONE" => match value.repr() {
+                ValueRepr::None => Ok(Value::None),
+                _ => Err(self.type_error(&format!("cannot convert {} to NONE", value.type_name()))),
+            },
             "INTEGER" => match value.repr() {
                 ValueRepr::Integer(_) => Ok(value.clone()),
                 ValueRepr::Float(f) => {
@@ -5325,14 +5455,14 @@ impl VM {
                     {
                         Ok(Value::Integer(t as i64))
                     } else {
-                        Err(self.runtime_error(&format!(
+                        Err(self.type_error(&format!(
                             "cannot convert FLOAT {} to INTEGER: out of range",
                             f
                         )))
                     }
                 }
                 ValueRepr::String(s) => s.parse::<i64>().map(Value::Integer).map_err(|_| {
-                    self.runtime_error(&format!("cannot convert STRING \"{}\" to INTEGER", s))
+                    self.type_error(&format!("cannot convert STRING \"{}\" to INTEGER", s))
                 }),
                 ValueRepr::Boolean(b) => Ok(Value::Integer(if b { 1 } else { 0 })),
                 ValueRepr::Byte(b) => Ok(Value::Integer(b as i64)),
@@ -5340,146 +5470,124 @@ impl VM {
                 ValueRepr::Char(c) => Ok(Value::Integer(c as i64)),
                 _ => {
                     Err(self
-                        .runtime_error(&format!("cannot convert {} to INTEGER", value.type_name())))
+                        .type_error(&format!("cannot convert {} to INTEGER", value.type_name())))
                 }
             },
-            "FLOAT" => {
-                match value.repr() {
-                    ValueRepr::Float(_) => Ok(value.clone()),
-                    ValueRepr::Integer(n) => Ok(Value::Float(n as f64)),
-                    ValueRepr::String(s) => s.parse::<f64>().map(Value::Float).map_err(|_| {
-                        self.runtime_error(&format!("cannot convert STRING \"{}\" to FLOAT", s))
-                    }),
-                    ValueRepr::Boolean(b) => Ok(Value::Float(if b { 1.0 } else { 0.0 })),
-                    ValueRepr::Byte(b) => Ok(Value::Float(b as f64)),
-                    ValueRepr::Uint(u) => Ok(Value::Float(u as f64)),
-                    _ => Err(self
-                        .runtime_error(&format!("cannot convert {} to FLOAT", value.type_name()))),
+            "FLOAT" => match value.repr() {
+                ValueRepr::Float(_) => Ok(value.clone()),
+                ValueRepr::Integer(n) => Ok(Value::Float(n as f64)),
+                ValueRepr::String(s) => s.parse::<f64>().map(Value::Float).map_err(|_| {
+                    self.type_error(&format!("cannot convert STRING \"{}\" to FLOAT", s))
+                }),
+                ValueRepr::Boolean(b) => Ok(Value::Float(if b { 1.0 } else { 0.0 })),
+                ValueRepr::Byte(b) => Ok(Value::Float(b as f64)),
+                ValueRepr::Uint(u) => Ok(Value::Float(u as f64)),
+                _ => {
+                    Err(self.type_error(&format!("cannot convert {} to FLOAT", value.type_name())))
                 }
-            }
+            },
             "STRING" => match value.repr() {
-                ValueRepr::None => Err(self.runtime_error("cannot convert NONE to STRING")),
+                ValueRepr::None => Err(self.type_error("cannot convert NONE to STRING")),
                 _ => Ok(Value::String(rc_str(format!("{}", value)))),
             },
             "BOOLEAN" => match value.repr() {
                 ValueRepr::Boolean(_) => Ok(value.clone()),
                 _ => Ok(Value::Boolean(value.is_truthy())),
             },
-            "CHAR" => {
-                match value.repr() {
-                    ValueRepr::Char(_) => Ok(value.clone()),
-                    ValueRepr::Integer(n) => char::from_u32(n as u32)
-                        .map(Value::Char)
-                        .ok_or_else(|| self.runtime_error(&format!("invalid char code: {}", n))),
-                    ValueRepr::String(s) => {
-                        let mut chars = s.chars();
-                        match (chars.next(), chars.next()) {
-                            (Some(c), None) => Ok(Value::Char(c)),
-                            _ => Err(self
-                                .runtime_error(&format!("cannot convert string '{}' to CHAR", s))),
+            "CHAR" => match value.repr() {
+                ValueRepr::Char(_) => Ok(value.clone()),
+                ValueRepr::Integer(n) => char::from_u32(n as u32)
+                    .map(Value::Char)
+                    .ok_or_else(|| self.runtime_error(&format!("invalid char code: {}", n))),
+                ValueRepr::String(s) => {
+                    let mut chars = s.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(c), None) => Ok(Value::Char(c)),
+                        _ => {
+                            Err(self.type_error(&format!("cannot convert string '{}' to CHAR", s)))
                         }
                     }
-                    _ => Err(self
-                        .runtime_error(&format!("cannot convert {} to CHAR", value.type_name()))),
                 }
-            }
+                _ => Err(self.type_error(&format!("cannot convert {} to CHAR", value.type_name()))),
+            },
             "BYTE" => match value.repr() {
                 ValueRepr::Byte(_) => Ok(value.clone()),
                 ValueRepr::Integer(n) => {
                     if !(0..=255).contains(&n) {
-                        Err(self.runtime_error(&format!(
-                            "cannot convert INTEGER {} to BYTE (0-255)",
-                            n
-                        )))
+                        Err(self
+                            .type_error(&format!("cannot convert INTEGER {} to BYTE (0-255)", n)))
                     } else {
                         Ok(Value::Byte(n as u8))
                     }
                 }
                 ValueRepr::Uint(u) => {
                     if u > 255 {
-                        Err(self
-                            .runtime_error(&format!("cannot convert UINT {} to BYTE (0-255)", u)))
+                        Err(self.type_error(&format!("cannot convert UINT {} to BYTE (0-255)", u)))
                     } else {
                         Ok(Value::Byte(u as u8))
                     }
                 }
                 ValueRepr::Char(c) => Ok(Value::Byte(c as u8)),
                 ValueRepr::Boolean(b) => Ok(Value::Byte(if b { 1 } else { 0 })),
-                _ => {
-                    Err(self
-                        .runtime_error(&format!("cannot convert {} to BYTE", value.type_name())))
-                }
+                _ => Err(self.type_error(&format!("cannot convert {} to BYTE", value.type_name()))),
             },
             "UINT" => match value.repr() {
                 ValueRepr::Uint(_) => Ok(value.clone()),
                 ValueRepr::Integer(n) => u64::try_from(n).map(Value::Uint).map_err(|_| {
-                    self.runtime_error(&format!("cannot convert INTEGER {} to UINT (>= 0)", n))
+                    self.type_error(&format!("cannot convert INTEGER {} to UINT (>= 0)", n))
                 }),
                 ValueRepr::Float(f) => {
                     let t = f.trunc();
                     if f.is_finite() && (0.0..18446744073709551616.0).contains(&t) {
                         Ok(Value::Uint(t as u64))
                     } else {
-                        Err(self
-                            .runtime_error(&format!("cannot convert FLOAT {} to UINT (>= 0)", f)))
+                        Err(self.type_error(&format!("cannot convert FLOAT {} to UINT (>= 0)", f)))
                     }
                 }
                 ValueRepr::Byte(b) => Ok(Value::Uint(b as u64)),
                 ValueRepr::String(s) => s.trim().parse::<u64>().map(Value::Uint).map_err(|_| {
-                    self.runtime_error(&format!("cannot convert STRING \"{}\" to UINT", s))
+                    self.type_error(&format!("cannot convert STRING \"{}\" to UINT", s))
                 }),
                 ValueRepr::Boolean(b) => Ok(Value::Uint(u64::from(b))),
+                _ => Err(self.type_error(&format!("cannot convert {} to UINT", value.type_name()))),
+            },
+            "ARRAY" => match value.repr() {
+                ValueRepr::Array(_) => Ok(value.clone()),
+                ValueRepr::String(s) => {
+                    let elements: Vec<Value> = s
+                        .chars()
+                        .map(|c| Value::String(OxStr::from_char(c)))
+                        .collect();
+                    Ok(Value::Array(Rc::new(RefCell::new(elements.into()))))
+                }
                 _ => {
-                    Err(self
-                        .runtime_error(&format!("cannot convert {} to UINT", value.type_name())))
+                    Err(self.type_error(&format!("cannot convert {} to ARRAY", value.type_name())))
                 }
             },
-            "ARRAY" => {
-                match value.repr() {
-                    ValueRepr::Array(_) => Ok(value.clone()),
-                    ValueRepr::String(s) => {
-                        let elements: Vec<Value> = s
-                            .chars()
-                            .map(|c| Value::String(OxStr::from_char(c)))
-                            .collect();
-                        Ok(Value::Array(Rc::new(RefCell::new(elements.into()))))
-                    }
-                    _ => Err(self
-                        .runtime_error(&format!("cannot convert {} to ARRAY", value.type_name()))),
+            "TUPLE" => match value.repr() {
+                ValueRepr::Tuple(_) => Ok(value.clone()),
+                _ => {
+                    Err(self.type_error(&format!("cannot convert {} to TUPLE", value.type_name())))
                 }
-            }
-            "TUPLE" => {
-                match value.repr() {
-                    ValueRepr::Tuple(_) => Ok(value.clone()),
-                    _ => Err(self
-                        .runtime_error(&format!("cannot convert {} to TUPLE", value.type_name()))),
-                }
-            }
+            },
             "MAP" => match value.repr() {
                 ValueRepr::Map(_) => Ok(value.clone()),
-                _ => {
-                    Err(self.runtime_error(&format!("cannot convert {} to MAP", value.type_name())))
-                }
+                _ => Err(self.type_error(&format!("cannot convert {} to MAP", value.type_name()))),
             },
             "SET" => match value.repr() {
                 ValueRepr::Set(_) => Ok(value.clone()),
-                _ => {
-                    Err(self.runtime_error(&format!("cannot convert {} to SET", value.type_name())))
-                }
+                _ => Err(self.type_error(&format!("cannot convert {} to SET", value.type_name()))),
             },
             "VALUE" => Ok(Value::Wrapped(Rc::new(value.clone()))),
-            "ENUM" => {
-                match value.repr() {
-                    ValueRepr::EnumInstance(_) | ValueRepr::EnumDef(_) => Ok(value.clone()),
-                    _ => Err(self
-                        .runtime_error(&format!("cannot convert {} to ENUM", value.type_name()))),
-                }
-            }
+            "ENUM" => match value.repr() {
+                ValueRepr::EnumInstance(_) | ValueRepr::EnumDef(_) => Ok(value.clone()),
+                _ => Err(self.type_error(&format!("cannot convert {} to ENUM", value.type_name()))),
+            },
             _ => {
                 if value.effective_type_name() == target {
                     Ok(value.clone())
                 } else {
-                    Err(self.runtime_error(&format!(
+                    Err(self.type_error(&format!(
                         "cannot convert {} to {}",
                         value.effective_type_name(),
                         target

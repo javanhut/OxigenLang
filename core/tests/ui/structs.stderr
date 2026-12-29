@@ -1,0 +1,32 @@
+error[E0041]: `Point` has no field or method `z`
+  --> structs.oxi:5:11
+  |
+5 | println(p.z)
+  |           ^
+  = help: check the struct definition for its fields and methods
+  = note: run `oxigen explain E0041` for more information
+
+error[E0040]: field `x` cannot hold this value
+  --> structs.oxi:6:7
+  |
+6 | p.x = "one"
+  |       ^^^^^ expected <int>, got <str>
+  = note: run `oxigen explain E0040` for more information
+
+error[E0033]: `Point` is missing `y`
+  --> structs.oxi:7:9
+  |
+7 | println(Point(1))
+  |         ^^^^^
+  = help: give every field a value, or none at all for zero values
+  = note: run `oxigen explain E0033` for more information
+
+error[E0041]: enum `Color` has no variant `Gren`
+  --> structs.oxi:8:15
+  |
+8 | println(Color.Gren)
+  |               ^^^^
+  = help: did you mean `Green`?
+  |
+8 | println(Color.Green)
+  = note: run `oxigen explain E0041` for more information

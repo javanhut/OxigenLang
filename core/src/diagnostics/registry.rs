@@ -48,6 +48,9 @@ pub const INTERRUPTED: Code = Code("E0037");
 
 pub const UNDEFINED_NAME: Code = Code("E0038");
 pub const SUSPICIOUS_LOGIC: Code = Code("E0039");
+pub const TYPE_MISMATCH: Code = Code("E0040");
+pub const UNKNOWN_MEMBER: Code = Code("E0041");
+pub const CONTRACT_BROKEN: Code = Code("E0042");
 
 pub struct Entry {
     pub code: Code,
@@ -545,6 +548,58 @@ the comparison, which Oxigen distributes, or spell each comparison out:
     cmd == (\"quit\" or \"exit\")
     cmd == \"quit\" or cmd == \"exit\"
     cmd != \"quit\" and cmd != \"exit\"
+",
+    },
+    Entry {
+        code: TYPE_MISMATCH,
+        title: "type mismatch",
+        explanation: "\
+A value has a different type from the one its variable, parameter, field or
+return type declares, or an operator got two types it cannot combine.
+
+    fun add(a <int>, b <int>) <int> { a + b }
+    add(\"a\", 2)          // error: parameter `a` is <int>, got a string
+
+Convert the value, or change the annotation:
+
+    add(int(\"4\"), 2)
+
+Declaring a variable with a type converts the value where it can (`\"42\"`
+becomes 42) and fails with this error where it cannot. Arguments, return values
+and later assignments are never converted.
+",
+    },
+    Entry {
+        code: UNKNOWN_MEMBER,
+        title: "no such member",
+        explanation: "\
+A module, struct or enum was asked for a name it does not define.
+
+    introduce math
+    math.sqroot(4)       // error: did you mean `sqrt`?
+
+`oxigen doc <module>` lists what a standard library module offers. For a
+struct, check its fields, its `includes` methods and those of its parent.
+",
+    },
+    Entry {
+        code: CONTRACT_BROKEN,
+        title: "contract broken",
+        explanation: "\
+A function's `requires` or `ensures` condition was not true.
+
+    fun withdraw(balance <int>, amount <int>) <int>
+        requires amount <= balance
+        ensures result >= 0
+    {
+        balance - amount
+    }
+
+    withdraw(10, 50)     // error: `withdraw` requires amount <= balance
+
+A broken `requires` is a mistake in the caller: it passed arguments the
+function does not accept. A broken `ensures` is a mistake in the function
+itself: it returned a `result` it promised not to.
 ",
     },
     Entry {

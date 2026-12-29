@@ -13,7 +13,9 @@ pub fn print_version() {
 }
 
 use oxigen_core::compiler::Compiler;
-use oxigen_core::diagnostics::{DiagnosticSink, Severity, SourceFile, render};
+use oxigen_core::diagnostics::{
+    Applicability, DiagnosticSink, Edit, Help, Severity, SourceFile, registry, render,
+};
 use oxigen_core::formatter::Formatter;
 use oxigen_core::lexer::Lexer;
 use oxigen_core::parser::Parser;
@@ -201,16 +203,33 @@ fn discover_files(dir: &std::path::Path, suffix: &str, out: &mut Vec<PathBuf>) {
 }
 
 /// Outcome of running a single test file.
+#[derive(Default)]
 struct FileResult {
+    /// One JSON object per test, for `--json`.
+    tests: Vec<serde_json::Value>,
     passed: usize,
     failed: usize,
     /// The stdout block for this file (empty for files with no `<test>` blocks).
     output: String,
 }
 
+/// One test for `--json`. A file that could not be run has no test name.
+fn test_json(
+    path: &std::path::Path,
+    name: Option<&str>,
+    failure: Option<&str>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "file": path.display().to_string(),
+        "name": name,
+        "passed": failure.is_none(),
+        "message": failure,
+    })
+}
+
 /// Run every `<test>` block in a single file. The per-file output is returned
 /// in `output`.
-fn run_test_file(path: &std::path::Path, color: bool) -> FileResult {
+fn run_test_file(path: &std::path::Path, color: bool, only: Option<&str>) -> FileResult {
     use std::fmt::Write as _;
 
     let display = path.display();
@@ -221,6 +240,11 @@ fn run_test_file(path: &std::path::Path, color: bool) -> FileResult {
                 passed: 0,
                 failed: 1,
                 output: format!("{}\n  error reading file: {}", display, e),
+                tests: vec![test_json(
+                    path,
+                    None,
+                    Some(&format!("error reading file: {e}")),
+                )],
             };
         }
     };
@@ -234,6 +258,7 @@ fn run_test_file(path: &std::path::Path, color: bool) -> FileResult {
             passed: 0,
             failed: 1,
             output: format!("{}\n{}", display, parser.format_errors()),
+            tests: vec![test_json(path, None, Some(&parser.format_errors()))],
         };
     }
 
@@ -244,18 +269,24 @@ fn run_test_file(path: &std::path::Path, color: bool) -> FileResult {
                 passed: 0,
                 failed: 1,
                 output: format!("{}\n  could not resolve path: {}", display, e),
+                tests: vec![test_json(
+                    path,
+                    None,
+                    Some(&format!("could not resolve path: {e}")),
+                )],
             };
         }
     };
 
-    let outcomes = oxigen_core::test_runner::run_vm_tests(&program, &contents, Some(file_path_buf));
+    let outcomes = oxigen_core::test_runner::run_matching_tests(
+        &program,
+        &contents,
+        Some(file_path_buf),
+        only,
+    );
 
     if outcomes.is_empty() {
-        return FileResult {
-            passed: 0,
-            failed: 0,
-            output: String::new(),
-        };
+        return FileResult::default();
     }
 
     let mut output = format!("{}", display);
@@ -283,22 +314,51 @@ fn run_test_file(path: &std::path::Path, color: bool) -> FileResult {
             }
         }
     }
+    let tests = outcomes
+        .iter()
+        .map(|o| {
+            let failure = (!o.passed).then(|| o.message.as_deref().unwrap_or("failed"));
+            test_json(path, Some(&o.name), failure)
+        })
+        .collect();
     FileResult {
         passed,
         failed,
         output,
+        tests,
     }
 }
 
 /// `oxigen test [path ...]`: discover and run test files.
-fn run_tests_command(paths: &[String]) {
+///
+/// `--json` prints one object instead of text; `-k text` runs only the tests
+/// whose name contains `text`.
+fn run_tests_command(args: &[String]) {
+    let mut json = false;
+    let mut only: Option<String> = None;
+    let mut paths: Vec<String> = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--json" => json = true,
+            "-k" => match args.next() {
+                Some(text) => only = Some(text.clone()),
+                None => usage_error("`-k` needs some text", Some("oxigen test -k <text>")),
+            },
+            option if option.starts_with('-') => usage_error(
+                &format!("unknown option `{option}`"),
+                Some("oxigen test [--json] [-k text] [file.oxi|dir]"),
+            ),
+            path => paths.push(path.to_string()),
+        }
+    }
     let mut files: Vec<PathBuf> = Vec::new();
 
     if paths.is_empty() {
         let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         discover_files(&cwd, "_test.oxi", &mut files);
     } else {
-        for arg in paths {
+        for arg in &paths {
             let p = PathBuf::from(arg);
             if p.is_dir() {
                 discover_files(&p, "_test.oxi", &mut files);
@@ -311,7 +371,14 @@ fn run_tests_command(paths: &[String]) {
     }
 
     if files.is_empty() {
-        println!("No test files found (looking for *_test.oxi).");
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({ "passed": 0, "failed": 0, "tests": [] })
+            );
+        } else {
+            println!("No test files found (looking for *_test.oxi).");
+        }
         return;
     }
 
@@ -319,9 +386,11 @@ fn run_tests_command(paths: &[String]) {
     let mut total_passed = 0;
     let mut total_failed = 0;
     let mut any_printed = false;
+    let mut tests = Vec::new();
     for file in &files {
-        let result = run_test_file(file, color);
-        if !result.output.is_empty() {
+        let result = run_test_file(file, color, only.as_deref());
+        tests.extend(result.tests);
+        if !json && !result.output.is_empty() {
             if any_printed {
                 println!();
             }
@@ -330,6 +399,28 @@ fn run_tests_command(paths: &[String]) {
         }
         total_passed += result.passed;
         total_failed += result.failed;
+    }
+
+    // A filter that matches nothing is a mistake, not a pass.
+    let no_match = only.filter(|_| total_passed + total_failed == 0);
+    if json {
+        let mut report = serde_json::json!({
+            "passed": total_passed,
+            "failed": total_failed,
+            "tests": tests,
+        });
+        if let Some(text) = &no_match {
+            report["error"] = format!("no test name contains {text:?}").into();
+        }
+        println!("{report}");
+        if total_failed > 0 || no_match.is_some() {
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(text) = no_match {
+        eprintln!("error: no test name contains {text:?}");
+        std::process::exit(1);
     }
 
     if any_printed {
@@ -356,14 +447,10 @@ fn run_tests_command(paths: &[String]) {
     }
 }
 
-fn check_file(file_path: &str, json: bool) {
-    if !PathBuf::from(file_path).is_file() {
-        usage_error(&format!("no such file: `{file_path}`"), None);
-    }
-    let contents = read_source(file_path);
-
-    let lexer = Lexer::new(&contents);
-    let mut parser = Parser::with_file(lexer, &contents, file_path);
+/// Everything `check` finds in `contents`, sorted out and without repeats.
+fn diagnose(file_path: &str, contents: &str) -> (DiagnosticSink, SourceFile) {
+    let lexer = Lexer::new(contents);
+    let mut parser = Parser::with_file(lexer, contents, file_path);
     let program = parser.parse_program();
 
     let source = parser.source_file();
@@ -373,11 +460,72 @@ fn check_file(file_path: &str, json: bool) {
     if !sink.has_errors() {
         let mut builtins = std::collections::HashMap::new();
         oxigen_core::vm::builtins::register_builtins(&mut builtins);
-        let known = |name: &str| builtins.contains_key(name) || matches!(name, "__args" | "expect");
-        sink.extend(Compiler::new().check(&program, &known));
+        let mut known: std::collections::HashSet<String> = builtins.into_keys().collect();
+        known.extend(["__args".to_string(), "expect".to_string()]);
+        let importer = PathBuf::from(file_path);
+        let importer = importer.canonicalize().unwrap_or(importer);
+        let load = |path: &str| oxigen_core::vm::module_source(path, &importer);
+        sink.extend(oxigen_core::typecheck::check(&program, &known, &load));
     }
 
     sink.deduplicate();
+    (sink, source)
+}
+
+/// Applies the machine-applicable fixes to `file_path` until none are left,
+/// and returns how many there were.
+fn fix_file(file_path: &str) -> usize {
+    let mut contents = read_source(file_path);
+    let mut fixed = 0;
+    loop {
+        let (sink, _) = diagnose(file_path, &contents);
+        let mut edits: Vec<Edit> = Vec::new();
+        for help in sink.diagnostics().iter().flat_map(|d| &d.helps) {
+            if let Help::Suggestion {
+                edits: new,
+                applicability: Applicability::MachineApplicable,
+                ..
+            } = help
+            {
+                edits.extend(new.iter().cloned());
+            }
+        }
+        // Last first, so that earlier offsets stay right.
+        edits.sort_by_key(|e| std::cmp::Reverse(e.span.start.offset));
+        let mut limit = contents.len();
+        let mut applied = 0;
+        for edit in edits {
+            let (start, end) = (edit.span.start.offset, edit.span.end.offset);
+            if start < end && end <= limit && contents.get(start..end).is_some() {
+                contents.replace_range(start..end, &edit.replacement);
+                limit = start;
+                applied += 1;
+            }
+        }
+        if applied == 0 {
+            break;
+        }
+        fixed += applied;
+    }
+    if fixed > 0
+        && let Err(e) = write_atomically(file_path, &contents)
+    {
+        eprintln!("Error writing {file_path}: {e}");
+        std::process::exit(1);
+    }
+    fixed
+}
+
+fn check_file(file_path: &str, json: bool, fix: bool) {
+    if !PathBuf::from(file_path).is_file() {
+        usage_error(&format!("no such file: `{file_path}`"), None);
+    }
+    let fixed = if fix { fix_file(file_path) } else { 0 };
+    let contents = read_source(file_path);
+    let (sink, source) = diagnose(file_path, &contents);
+    if fixed > 0 {
+        eprintln!("{file_path}: applied {fixed} fix(es)");
+    }
     if json {
         let payload: Vec<serde_json::Value> = sink
             .diagnostics()
@@ -533,7 +681,7 @@ fn write_atomically(path: &str, contents: &str) -> std::io::Result<()> {
 /// the *code* was bad).
 const EXIT_USAGE: i32 = 2;
 
-const SUBCOMMANDS: [&str; 5] = ["check", "fmt", "test", "explain", "doc"];
+const SUBCOMMANDS: [&str; 6] = ["check", "fmt", "test", "explain", "doc", "guide"];
 
 fn print_usage() {
     print_version();
@@ -542,15 +690,20 @@ fn print_usage() {
     println!("  oxigen [options] <file.oxi> [script args...]   Run a script");
     println!("  oxigen [options]                               Start the REPL");
     println!(
-        "  oxigen check [--json] <file.oxi>               Report errors and warnings without running"
+        "  oxigen check [--json] [--fix] <file.oxi>       Report errors and warnings without running"
     );
     println!(
         "                                                 (JSON when --json or not a terminal)"
     );
+    println!(
+        "                                                 --fix: apply the certain fixes first"
+    );
     println!("  oxigen fmt [--check] <file.oxi|dir>...         Format files in place");
     println!("                                                 --check: report and exit 1 instead");
-    println!("  oxigen test [file.oxi|dir]                     Run *_test.oxi suites");
-    println!("  oxigen explain <CODE>                          Explain an error code");
+    println!("  oxigen test [--json] [-k text] [file|dir]      Run *_test.oxi suites");
+    println!("                                                 -k: only tests named like `text`");
+    println!("  oxigen explain <CODE>|--list                   Explain an error code");
+    println!("  oxigen guide [topic]                           The language on one page");
     println!("  oxigen doc [module|module.fn|fn|builtins]      Show the reference docs");
     println!();
     println!("Options (must come BEFORE the file; anything after it goes to the script):");
@@ -637,14 +790,15 @@ fn main() {
         Some("--help" | "-h") => print_usage(),
         Some("check") => {
             let json = tail.iter().any(|a| a == "--json") || !std::io::stdout().is_terminal();
-            match tail.iter().find(|a| *a != "--json") {
+            let fix = tail.iter().any(|a| a == "--fix");
+            match tail.iter().find(|a| *a != "--json" && *a != "--fix") {
                 Some(path) => {
                     let path = path.clone();
-                    on_big_stack(move || check_file(&path, json));
+                    on_big_stack(move || check_file(&path, json, fix));
                 }
                 None => usage_error(
                     "`check` needs a file",
-                    Some("oxigen check [--json] <file.oxi>"),
+                    Some("oxigen check [--json] [--fix] <file.oxi>"),
                 ),
             }
         }
@@ -671,6 +825,18 @@ fn main() {
                 std::process::exit(1);
             }
         },
+        Some("guide") => match doc::guide(rest.get(1).map(String::as_str)) {
+            Ok(text) => println!("{text}"),
+            Err(message) => {
+                eprintln!("error: {message}");
+                std::process::exit(1);
+            }
+        },
+        Some("explain") if rest.get(1).is_some_and(|a| a == "--list") => {
+            for entry in registry::all() {
+                println!("{}  {}", entry.code, entry.title);
+            }
+        }
         Some("explain") => match rest.get(1) {
             Some(code) => match render::explain(code) {
                 Some(text) => println!("{text}"),
