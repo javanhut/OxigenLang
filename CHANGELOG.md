@@ -1,5 +1,55 @@
 # Changelog
 
+## Unreleased
+
+### Added: `oxigen check` looks at types, calls and members
+
+`check` now reports calls with missing, extra, misnamed, swapped or wrongly
+typed arguments, values that do not fit a declared variable, field or return
+type, and members a module, struct or enum does not have. It reports only what
+is certain to fail when the line runs, so untyped code stays quiet. An unknown
+member of `self` is a warning, since a child struct may define it.
+
+### Added: contracts
+
+A function can state what it needs and what it promises:
+
+```oxi
+fun withdraw(balance <int>, amount <int>) <int>
+    requires amount <= balance
+    ensures result >= 0
+{
+    balance - amount
+}
+```
+
+Both are checked on every call, under the interpreter and the JIT. A broken one
+is error `E0042` and shows the arguments or the returned value. `requires` and
+`ensures` are keywords only in this position.
+
+In an `ensures`, `old(value)` is what `value` was when the function was called,
+so a promise can compare before and after: `ensures balance == old(balance) +
+amount`. Collections and structs are copied, so later changes do not show.
+
+### Added: tooling
+
+- `oxigen guide` prints the language on one page, and `oxigen guide <topic>`
+  a full guide.
+- `oxigen test --json` reports each test as JSON, and `-k text` runs only the
+  tests whose name contains `text`. An unknown option is now an error.
+- `oxigen check --fix` applies the fixes that are certain.
+- Misspelled names get a "did you mean" in `check`, `doc`, and at runtime.
+
+### Changed: more specific error codes
+
+Type mismatches are `E0040`, unknown members `E0041` and undefined variables
+`E0038` at runtime, where all of them used to be `E0031`.
+
+### Fixed
+
+- `oxigen explain --list`, which an error message recommends, now works.
+- An error at `skip` or `stop` pointed at the wrong column.
+
 ## 0.2.4
 
 ### Fixed: return types no longer slow down the JIT

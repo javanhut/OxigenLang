@@ -58,6 +58,8 @@ or extend them.
 oxigen test                 # discover and run every *_test.oxi under the cwd
 oxigen test math_test.oxi   # run a single file
 oxigen test ./tests         # run every *_test.oxi under a directory
+oxigen test -k parse        # only tests whose name contains "parse"
+oxigen test --json          # one JSON object: passed, failed, and each test
 ```
 
 Discovery is recursive and skips hidden directories, `target/`, and

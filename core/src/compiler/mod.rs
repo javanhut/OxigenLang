@@ -243,6 +243,11 @@ struct CompilerFrame {
     /// `CheckReturn` against it. `None` when no return type was written (or it was
     /// `<generic>`, which accepts anything).
     return_type: Option<u16>,
+    /// The function's `ensures` clauses, checked before every `Return`.
+    ensures: Vec<Contract>,
+    /// While an `ensures` condition is compiled, the height of `locals` below
+    /// its `result`. Locals from here up exist only in the condition.
+    condition_floor: usize,
     /// Every `SetLocal` emitted: `(offset, slot, lock of the binding written)`.
     /// `finalize_local_locks` uses it to re-attach each typed binding's lock to its
     /// own writes.
@@ -280,10 +285,18 @@ impl CompilerFrame {
             loop_handler_depths: Vec::new(),
             each_body_depth: 0,
             return_type: None,
+            ensures: Vec::new(),
+            condition_floor: 0,
             local_writes: Vec::new(),
             temps: 0,
         }
     }
+}
+
+/// The local holding the entry value of the `old(...)` numbered `id`. Not a
+/// name a program can write.
+fn old_local(id: usize) -> String {
+    format!("old#{id}")
 }
 
 /// Compiles an AST into bytecode.
@@ -420,7 +433,11 @@ impl Compiler {
     /// program reads that nothing defines, plus warnings for logic that compiles but
     /// is almost certainly a mistake. `known` lists names that exist without being
     /// defined in the program: builtins, and whatever the host adds.
-    pub fn check(mut self, program: &Program, known: &dyn Fn(&str) -> bool) -> Vec<Diagnostic> {
+    pub fn check(
+        mut self,
+        program: &Program,
+        known: &std::collections::HashSet<String>,
+    ) -> Vec<Diagnostic> {
         self.lint = Some(Box::default());
         let mut lint = None;
         let mut out = Vec::new();
@@ -432,14 +449,23 @@ impl Compiler {
         };
         let mut reported = std::collections::HashSet::new();
         for (name, span) in lint.reads {
-            if lint.defs.contains(&name) || known(&name) || !reported.insert(name.clone()) {
+            if lint.defs.contains(&name) || known.contains(&name) || !reported.insert(name.clone())
+            {
                 continue;
             }
-            out.push(
-                Diagnostic::error(codes::UNDEFINED_NAME, span, format!("undefined name `{name}`"))
-                    .label("nothing in this program defines it")
-                    .help("define it with `name := value`, import it with `introduce`, or check the spelling"),
-            );
+            let d = Diagnostic::error(
+                codes::UNDEFINED_NAME,
+                span,
+                format!("undefined name `{name}`"),
+            )
+            .label("nothing in this program defines it");
+            out.push(crate::typecheck::suggest(
+                d,
+                &name,
+                span,
+                lint.defs.iter().chain(known).map(String::as_str),
+                "define it with `name := value`, import it with `introduce`, or check the spelling",
+            ));
         }
         out.extend(lint.warnings);
         out
@@ -1310,6 +1336,7 @@ impl Compiler {
             | Expression::StringInterp { token, .. }
             | Expression::Diverge { token, .. }
             | Expression::DivergeEach { token, .. }
+            | Expression::Old { token, .. }
             | Expression::Converge { token, .. }
             | Expression::EnumVariantConstruct { token, .. } => token.span.line() as u32,
             Expression::Ident(ident) => ident.token.span.line() as u32,
@@ -1380,6 +1407,7 @@ impl Compiler {
             | Expression::StringInterp { token, .. }
             | Expression::Diverge { token, .. }
             | Expression::DivergeEach { token, .. }
+            | Expression::Old { token, .. }
             | Expression::Converge { token, .. }
             | Expression::EnumVariantConstruct { token, .. } => token.span.column() as u32,
             Expression::Ident(ident) => ident.token.span.column() as u32,
@@ -1413,7 +1441,7 @@ impl Compiler {
             Statement::Unpack { names, .. } => {
                 names.first().map_or(0, |n| n.token.span.column() as u32)
             }
-            Statement::Skip { token } | Statement::Stop { token } => token.span.line() as u32,
+            Statement::Skip { token } | Statement::Stop { token } => token.span.column() as u32,
         }
     }
 
@@ -1506,6 +1534,7 @@ impl Compiler {
                 if let Expression::FunctionLiteral {
                     parameters,
                     return_type,
+                    contracts,
                     body,
                     ..
                 } = value
@@ -1514,6 +1543,7 @@ impl Compiler {
                         Some(&name.value),
                         parameters,
                         return_type.as_ref(),
+                        contracts,
                         body,
                         line,
                     );
@@ -2390,6 +2420,7 @@ impl Compiler {
                     if let Expression::FunctionLiteral {
                         parameters,
                         return_type,
+                        contracts,
                         body,
                         ..
                     } = method_expr
@@ -2412,6 +2443,7 @@ impl Compiler {
                             Some(&method_name.value),
                             &method_params,
                             return_type.as_ref(),
+                            contracts,
                             body,
                             line,
                         );
@@ -2523,19 +2555,7 @@ impl Compiler {
             Statement::Introduce {
                 path, selective, ..
             } => {
-                let path_str = if path.is_relative {
-                    let mut s = String::new();
-                    for _ in 0..path.parent_levels {
-                        s.push_str("../");
-                    }
-                    if path.parent_levels == 0 {
-                        s.push_str("./");
-                    }
-                    s.push_str(&path.segments.join("/"));
-                    s
-                } else {
-                    path.segments.join("/")
-                };
+                let path_str = path.import_path();
 
                 let path_const = self.make_constant(Value::String(rc_str(path_str.as_str())), line);
 
@@ -2622,6 +2642,7 @@ impl Compiler {
                     token, variable, iterable, body,
                 ));
             }
+            Expression::Old { token, id, value } => self.compile_old(token, *id, value),
             Expression::Converge {
                 token,
                 task,
@@ -3023,10 +3044,18 @@ impl Compiler {
             Expression::FunctionLiteral {
                 parameters,
                 return_type,
+                contracts,
                 body,
                 ..
             } => {
-                self.compile_function(None, parameters, return_type.as_ref(), body, line);
+                self.compile_function(
+                    None,
+                    parameters,
+                    return_type.as_ref(),
+                    contracts,
+                    body,
+                    line,
+                );
             }
 
             Expression::StructLiteral {
@@ -3861,6 +3890,7 @@ impl Compiler {
         name: Option<&str>,
         parameters: &[TypedParam],
         return_type: Option<&TypeAnnotation>,
+        contracts: &[Contract],
         body: &[Statement],
         line: u32,
     ) {
@@ -3892,6 +3922,8 @@ impl Compiler {
             let tc = self.make_constant(Value::String(rc_str(rt.type_name().as_str())), line);
             self.current_frame_mut().return_type = Some(tc);
         }
+        self.current_frame_mut().ensures =
+            contracts.iter().filter(|c| c.ensures).cloned().collect();
 
         for param in parameters {
             self.add_local(
@@ -3917,6 +3949,15 @@ impl Compiler {
                 self.emit_op(OpCode::Pop, line);
                 self.patch_jump(end);
             }
+        }
+
+        for contract in contracts.iter().filter(|c| !c.ensures) {
+            self.compile_contract(contract);
+        }
+        for old in contracts.iter().flat_map(|c| &c.old_values) {
+            self.compile_expression(&old.value);
+            self.emit_op(OpCode::Lock, line);
+            self.add_local(&old_local(old.id), BindingKind::Mutable, None);
         }
 
         if body.is_empty() {
@@ -3976,7 +4017,81 @@ impl Compiler {
         if let Some(tc) = self.current_frame().return_type {
             self.emit_op_u16(OpCode::CheckReturn, tc, line);
         }
+        let ensures = std::mem::take(&mut self.current_frame_mut().ensures);
+        if !ensures.is_empty() {
+            // The returned value is on top of the stack: name it `result`.
+            self.with_held_as_locals(|c| {
+                c.begin_scope();
+                c.current_frame_mut().condition_floor = c.current_frame().locals.len();
+                c.add_local("result", BindingKind::Mutable, None);
+                for contract in &ensures {
+                    c.compile_contract(contract);
+                }
+                let frame = c.current_frame_mut();
+                frame.scope_depth -= 1;
+                frame.locals.pop();
+            });
+            self.current_frame_mut().ensures = ensures;
+        }
         self.emit_op(OpCode::Return, line);
+    }
+
+    /// Reads the entry value `old(value)` stands for. A name in `value` that
+    /// only the condition binds is an error.
+    fn compile_old(&mut self, token: &Token, id: usize, value: &Expression) {
+        let stored = old_local(id);
+        let holder = self
+            .frames
+            .iter()
+            .rposition(|f| f.locals.iter().any(|l| l.name == stored));
+        if let Some(holder) = holder {
+            let floor = self.frames[holder].condition_floor;
+            let bound_here = |name: &str| {
+                let own = self.frames[holder].locals.iter().skip(floor);
+                let inner = self.frames[holder + 1..].iter().flat_map(|f| &f.locals);
+                own.chain(inner).any(|l| l.name == name)
+            };
+            let bad = crate::typecheck::names_in(value)
+                .into_iter()
+                .find(|n| bound_here(&n.value));
+            if let Some(name) = bad {
+                let span = name.token.span;
+                if !self.errors.iter().any(|e| e.span == Some(span)) {
+                    self.report(
+                        Diagnostic::error(
+                            codes::UNDEFINED_NAME,
+                            span,
+                            format!("`old` cannot read `{}`", name.value),
+                        )
+                        .label("this has no value when the function is called")
+                        .help("`old(...)` can read parameters, fields and outer variables"),
+                    );
+                }
+                return;
+            }
+        }
+        self.compile_expression(&Expression::Ident(Identifier {
+            token: token.clone(),
+            value: stored,
+        }));
+    }
+
+    /// Evaluates a contract's condition and fails unless it holds.
+    fn compile_contract(&mut self, contract: &Contract) {
+        let line = contract.token.span.line() as u32;
+        self.loc_column_stack
+            .push(contract.token.span.column() as u32);
+        self.compile_expression(&contract.condition);
+        let kind = if contract.ensures {
+            "ensures"
+        } else {
+            "requires"
+        };
+        let clause = format!("{kind} {}", contract.text);
+        let clause = self.make_constant(Value::String(rc_str(clause.as_str())), line);
+        self.emit_op_u16(OpCode::CheckContract, clause, line);
+        self.emit_op(OpCode::Pop, line);
+        self.loc_column_stack.pop();
     }
 
     fn compile_pattern_function(
@@ -4011,7 +4126,7 @@ impl Compiler {
             value: condition.clone(),
         }];
 
-        self.compile_function(Some("__pattern__"), &params, None, &body, line);
+        self.compile_function(Some("__pattern__"), &params, None, &[], &body, line);
     }
 }
 

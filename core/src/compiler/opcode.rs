@@ -240,6 +240,9 @@ pub enum OpCode {
     /// becomes a tuple of its characters, so each step is O(1); every other
     /// value passes through unchanged.
     IterPrep,
+    /// Fail unless the condition on top of the stack (left in place) holds.
+    /// Operand: u16 constant, `requires <condition>` or `ensures <condition>`.
+    CheckContract,
 }
 
 /// Canonical byte layout of an instruction's operands.
@@ -317,7 +320,7 @@ pub(crate) struct OpInfo {
 impl OpCode {
     /// Convert a raw byte to an OpCode. Returns None for invalid bytes.
     pub fn from_byte(byte: u8) -> Option<OpCode> {
-        if byte <= OpCode::IterPrep as u8 {
+        if byte <= OpCode::CheckContract as u8 {
             Some(unsafe { std::mem::transmute::<u8, OpCode>(byte) })
         } else {
             None
@@ -420,7 +423,8 @@ impl OpCode {
             | OpCode::CheckType
             | OpCode::SetLocalLocked
             | OpCode::RangeLimit
-            | OpCode::CheckReturn => OperandLayout::U16,
+            | OpCode::CheckReturn
+            | OpCode::CheckContract => OperandLayout::U16,
 
             OpCode::StructLiteral
             | OpCode::DefineMethod
@@ -473,13 +477,12 @@ impl OpCode {
                 pushes: 1,
                 peeks: 0,
             },
-            SetLocal | SetGlobal | SetUpvalue | SetLocalLocked | CheckType | CheckReturn => {
-                StackEffect::Fixed {
-                    pops: 0,
-                    pushes: 0,
-                    peeks: 1,
-                }
-            }
+            SetLocal | SetGlobal | SetUpvalue | SetLocalLocked | CheckType | CheckReturn
+            | CheckContract => StackEffect::Fixed {
+                pops: 0,
+                pushes: 0,
+                peeks: 1,
+            },
             CloseUpvalueAt | Increment | Decrement | Jump | Loop | Main | PopHandler => {
                 StackEffect::Fixed {
                     pops: 0,
@@ -661,6 +664,7 @@ impl OpCode {
                 | SetLocalLocked
                 | RangeLimit
                 | CheckReturn
+                | CheckContract
         );
         OpProperties {
             may_allocate,
@@ -734,6 +738,7 @@ impl OpCode {
                 | MethodCall
                 | RangeLimit
                 | CheckReturn
+                | CheckContract
         ) {
             JitSupport::Native
         } else {
@@ -1001,7 +1006,7 @@ mod tests {
 
     #[test]
     fn every_opcode_has_canonical_metadata() {
-        for byte in 0..=OpCode::IterPrep as u8 {
+        for byte in 0..=OpCode::CheckContract as u8 {
             let op = OpCode::from_byte(byte).expect("contiguous opcode discriminants");
             let info = op.info();
             assert_eq!(op.fixed_len(), info.operands.fixed_instruction_len());

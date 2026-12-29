@@ -24,7 +24,8 @@ OxigenLang is a modern, lightweight programming language implemented in Rust. It
 - **Built-in Functions**: Built-in functions for I/O, collection manipulation, type conversion, and introspection.
 - **Two-Tier Error Model**: Propagating errors that halt execution alongside error *values* you can pass around — construct them with `<Error>`/`<Error<tag>>`, wrap success with `<Value>`, normalize fallible calls with `<type<Error || Value>>`, and inspect them with the `is_error`/`is_value` built-ins and the `result` module.
 - **C Interop**: Call any C library from a script by pasting its signatures: `ffi.open("m", {"cos": "double(double)"})`, then `libm.cos(0.0)`. Variadic functions, structs by value, out-parameters and callbacks are supported.
-- **Tooling**: `oxigen check` finds undefined names and suspicious logic without running anything, and `oxigen doc` shows the reference docs for any module or function in the terminal.
+- **Contracts**: `requires` and `ensures` clauses state what a function needs and promises, checked on every call.
+- **Tooling**: `oxigen check` finds undefined names, type mismatches, wrong calls and suspicious logic without running anything, `oxigen guide` shows the language on one page, and `oxigen doc` shows the reference docs for any module or function in the terminal.
 - **Testing**: A built-in test runner — write `<test>("name") { ... }` blocks with `expect(...)` matchers and run them with `oxigen test`. Exits non-zero on failure for CI.
 - **REPL**: Interactive shell for quick experimentation with persistent state across lines.
 

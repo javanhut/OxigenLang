@@ -240,6 +240,18 @@ pub struct ModulePath {
     pub parent_levels: usize,
 }
 
+impl ModulePath {
+    /// The path as the VM resolves it: `strings`, `./shapes`, `../lib/x`.
+    pub fn import_path(&self) -> String {
+        let prefix = match (self.is_relative, self.parent_levels) {
+            (false, _) => String::new(),
+            (true, 0) => "./".to_string(),
+            (true, levels) => "../".repeat(levels),
+        };
+        prefix + &self.segments.join("/")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct OptionArm {
     pub condition: Expression,
@@ -286,6 +298,27 @@ pub struct TypedParam {
     pub type_ann: Option<TypeAnnotation>,
     pub default: Option<Expression>,
     pub optional: bool,
+}
+
+/// `requires <condition>` or `ensures <condition>` after a function's
+/// signature. An `ensures` condition may read the returned value as `result`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Contract {
+    pub token: Token,
+    pub ensures: bool,
+    pub condition: Expression,
+    /// The condition as written, for the error message.
+    pub text: String,
+    /// The `old(...)` values the condition reads, evaluated on entry.
+    pub old_values: Vec<OldValue>,
+}
+
+/// The value of an `old(...)` in an `ensures` condition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OldValue {
+    /// Matches the `Expression::Old` that reads it. Unique within a program.
+    pub id: usize,
+    pub value: Expression,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -365,6 +398,7 @@ pub enum Expression {
         /// `fun area(w <int>, h <int>) <int> { ... }`: the declared return
         /// type, checked against every value the function returns.
         return_type: Option<TypeAnnotation>,
+        contracts: Vec<Contract>,
         body: Vec<Statement>,
     },
     StructLiteral {
@@ -460,6 +494,12 @@ pub enum Expression {
         task: Box<Expression>,
         timeout: Option<Box<Expression>>,
     },
+    /// `old(value)` in an `ensures` condition: what `value` was on entry.
+    Old {
+        token: Token,
+        id: usize,
+        value: Box<Expression>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -489,6 +529,7 @@ fn syn_thunk(tok: &Token, body: Vec<Statement>) -> Expression {
         token: tok.clone(),
         parameters: Vec::new(),
         return_type: None,
+        contracts: Vec::new(),
         body,
     }
 }

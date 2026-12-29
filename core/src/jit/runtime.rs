@@ -510,6 +510,19 @@ pub unsafe extern "C" fn jit_check_return(vm: *mut VM, type_idx: u32) -> u32 {
     }
 }
 
+/// `CheckContract`: the condition on the VM stack's top, left in place.
+pub unsafe extern "C" fn jit_check_contract(vm: *mut VM, clause_idx: u32) -> u32 {
+    let vm = unsafe { &mut *vm };
+    vm.sync_stack_from_view();
+    match vm.check_contract(clause_idx as u16) {
+        Ok(()) => 0,
+        Err(err) => {
+            vm.jit.stash_error(err);
+            1
+        }
+    }
+}
+
 /// `RangeLimit` when its bounds aren't both staged as ints: [start, end] ->
 /// `[limit]` on the VM stack, or the `range` builtin's error.
 pub unsafe extern "C" fn jit_range_limit(vm: *mut VM, step_idx: u32) -> u32 {

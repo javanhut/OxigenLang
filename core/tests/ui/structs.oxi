@@ -1,0 +1,8 @@
+struct Point { x <int> y <int> }
+enum Color { Red Green }
+
+p := Point(1, 2)
+println(p.z)
+p.x = "one"
+println(Point(1))
+println(Color.Gren)

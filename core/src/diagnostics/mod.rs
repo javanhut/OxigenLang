@@ -12,6 +12,7 @@
 
 pub mod registry;
 pub mod render;
+pub mod suggest;
 
 use crate::token::Span;
 

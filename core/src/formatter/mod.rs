@@ -354,6 +354,7 @@ impl Formatter {
                     token,
                     parameters,
                     return_type,
+                    contracts,
                     body,
                 } = value
                     && token.token_type == TokenType::Function
@@ -364,7 +365,7 @@ impl Formatter {
                     self.format_params(parameters);
                     self.push(")");
                     self.format_return_type(return_type.as_ref());
-                    self.format_function_body(body);
+                    self.format_function_body(contracts, body);
                     return;
                 }
                 self.push(&name.value);
@@ -649,6 +650,7 @@ impl Formatter {
                     if let Expression::FunctionLiteral {
                         parameters,
                         return_type,
+                        contracts,
                         body,
                         ..
                     } = method_expr
@@ -657,7 +659,7 @@ impl Formatter {
                         self.format_params(parameters);
                         self.push(")");
                         self.format_return_type(return_type.as_ref());
-                        self.format_function_body(body);
+                        self.format_function_body(contracts, body);
                     }
                     self.after_item(span, saved);
                     self.newline();
@@ -957,6 +959,7 @@ impl Formatter {
             Expression::FunctionLiteral {
                 parameters,
                 return_type,
+                contracts,
                 body,
                 ..
             } => {
@@ -964,7 +967,7 @@ impl Formatter {
                 self.format_params(parameters);
                 self.push(")");
                 self.format_return_type(return_type.as_ref());
-                self.format_function_body(body);
+                self.format_function_body(contracts, body);
             }
             Expression::StructLiteral {
                 struct_name,
@@ -1212,6 +1215,11 @@ impl Formatter {
                 self.format_expression(iterable);
                 self.block(" ", body);
             }
+            Expression::Old { value, .. } => {
+                self.push("old(");
+                self.format_expression(value);
+                self.push(")");
+            }
             Expression::Converge { task, timeout, .. } => {
                 self.push("converge ");
                 self.format_expression(task);
@@ -1293,8 +1301,12 @@ impl Formatter {
         }
     }
 
-    fn format_function_body(&mut self, body: &[Statement]) {
+    fn format_function_body(&mut self, contracts: &[Contract], body: &[Statement]) {
         self.function_bodies += 1;
+        if !contracts.is_empty() {
+            self.format_contracts(contracts, body);
+            return;
+        }
         if !self.colon_blocks()
             && body.len() == 1
             && let Statement::Expr(expr) = &body[0]
@@ -1307,6 +1319,32 @@ impl Formatter {
             return;
         }
         self.block(" ", body);
+    }
+
+    /// Each clause on its own line, one level in, with `{` on the line after.
+    fn format_contracts(&mut self, contracts: &[Contract], body: &[Statement]) {
+        for contract in contracts {
+            if self.single_line > 0 {
+                self.push(" ");
+            } else {
+                self.newline();
+                self.push_indent();
+                self.push("    ");
+            }
+            self.push(if contract.ensures {
+                "ensures "
+            } else {
+                "requires "
+            });
+            self.format_expression(&contract.condition);
+        }
+        if self.single_line > 0 || self.colon_blocks() {
+            self.block(" ", body);
+        } else {
+            self.newline();
+            self.push_indent();
+            self.block("", body);
+        }
     }
 
     /// Whether a body whose only statement is `expr` stays on the opener's line.
@@ -1454,6 +1492,7 @@ fn expr_span(expr: &Expression) -> Option<Span> {
         | Expression::StringInterp { token, .. }
         | Expression::Diverge { token, .. }
         | Expression::DivergeEach { token, .. }
+        | Expression::Old { token, .. }
         | Expression::Converge { token, .. } => Some(token.span),
     }
 }

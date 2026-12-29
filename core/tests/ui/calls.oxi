@@ -1,0 +1,7 @@
+introduce math
+
+fun area(width <int>, height <int>) <int> { width * height }
+
+println(area(3))
+println(area("3", 4))
+println(math.sqroot(16))

@@ -14,4 +14,5 @@ pub mod parser;
 pub mod process;
 pub mod test_runner;
 pub mod token;
+pub mod typecheck;
 pub mod vm;

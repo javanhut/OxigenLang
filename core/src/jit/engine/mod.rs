@@ -987,6 +987,21 @@ impl JitInner {
                             emit_early_exit_on_err(&mut builder, exit_block, status);
                             ip += 3;
                         }
+                        OpCode::CheckContract => {
+                            let idx = read_u16(code, ip + 1);
+                            maybe_emit_current_line(
+                                &mut builder,
+                                own_frame_ptr,
+                                line,
+                                col,
+                                &mut last_emitted_loc,
+                            );
+                            let idx_val = builder.ins().iconst(types::I32, idx as i64);
+                            let call = builder.ins().call(refs.check_contract, &[vm_val, idx_val]);
+                            let status = builder.inst_results(call)[0];
+                            emit_early_exit_on_err(&mut builder, exit_block, status);
+                            ip += 3;
+                        }
                         OpCode::RangeLimit => {
                             let idx = read_u16(code, ip + 1);
                             let step = match chunk.constants.get(idx as usize) {
