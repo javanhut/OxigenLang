@@ -27,6 +27,10 @@ Both are checked on every call, under the interpreter and the JIT. A broken one
 is error `E0042` and shows the arguments or the returned value. `requires` and
 `ensures` are keywords only in this position.
 
+In an `ensures`, `old(value)` is what `value` was when the function was called,
+so a promise can compare before and after: `ensures balance == old(balance) +
+amount`. Collections and structs are copied, so later changes do not show.
+
 ### Added: tooling
 
 - `oxigen guide` prints the language on one page, and `oxigen guide <topic>`

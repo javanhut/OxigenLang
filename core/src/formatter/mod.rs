@@ -1215,6 +1215,11 @@ impl Formatter {
                 self.format_expression(iterable);
                 self.block(" ", body);
             }
+            Expression::Old { value, .. } => {
+                self.push("old(");
+                self.format_expression(value);
+                self.push(")");
+            }
             Expression::Converge { task, timeout, .. } => {
                 self.push("converge ");
                 self.format_expression(task);
@@ -1487,6 +1492,7 @@ fn expr_span(expr: &Expression) -> Option<Span> {
         | Expression::StringInterp { token, .. }
         | Expression::Diverge { token, .. }
         | Expression::DivergeEach { token, .. }
+        | Expression::Old { token, .. }
         | Expression::Converge { token, .. } => Some(token.span),
     }
 }

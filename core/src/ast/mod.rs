@@ -309,6 +309,16 @@ pub struct Contract {
     pub condition: Expression,
     /// The condition as written, for the error message.
     pub text: String,
+    /// The `old(...)` values the condition reads, evaluated on entry.
+    pub old_values: Vec<OldValue>,
+}
+
+/// The value of an `old(...)` in an `ensures` condition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OldValue {
+    /// Matches the `Expression::Old` that reads it. Unique within a program.
+    pub id: usize,
+    pub value: Expression,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -483,6 +493,12 @@ pub enum Expression {
         token: Token,
         task: Box<Expression>,
         timeout: Option<Box<Expression>>,
+    },
+    /// `old(value)` in an `ensures` condition: what `value` was on entry.
+    Old {
+        token: Token,
+        id: usize,
+        value: Box<Expression>,
     },
 }
 

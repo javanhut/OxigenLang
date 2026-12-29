@@ -600,6 +600,16 @@ A function's `requires` or `ensures` condition was not true.
 A broken `requires` is a mistake in the caller: it passed arguments the
 function does not accept. A broken `ensures` is a mistake in the function
 itself: it returned a `result` it promised not to.
+
+An `ensures` condition sees parameters and fields as they are when the function
+returns. `old(value)` is what `value` was when the function was called:
+
+    fun countdown(n <int>) <int>
+        ensures result == old(n) - 1
+    {
+        n = n - 1
+        n
+    }
 ",
     },
     Entry {

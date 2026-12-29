@@ -81,7 +81,8 @@ main {
 ## Contracts
 
 `requires` states what a function needs, `ensures` what its `result` promises.
-Both are checked on every call.
+Both are checked on every call. In an `ensures`, `old(x)` is what `x` was when
+the function was called.
 
 ```oxi
 fun withdraw(balance <int>, amount <int>) <int>

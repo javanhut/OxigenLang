@@ -236,6 +236,7 @@ fn children(node: Node<'_>) -> Vec<Node<'_>> {
                 out.push(E(iterable));
                 out.extend(stmts(body));
             }
+            Expression::Old { value, .. } => out.push(E(value)),
             Expression::Converge { task, timeout, .. } => {
                 out.push(E(task));
                 out.extend(timeout.iter().map(|t| E(t)));
@@ -252,6 +253,19 @@ fn visit<'a>(program: &'a Program, f: &mut dyn FnMut(Node<'a>)) {
         f(node);
         todo.extend(children(node));
     }
+}
+
+/// Every name `expr` reads, at any depth.
+pub(crate) fn names_in(expr: &Expression) -> Vec<&Identifier> {
+    let mut names = Vec::new();
+    let mut todo = vec![Node::E(expr)];
+    while let Some(node) = todo.pop() {
+        if let Node::E(Expression::Ident(name)) = node {
+            names.push(name);
+        }
+        todo.extend(children(node));
+    }
+    names
 }
 
 /// What the only binding of a name is.
@@ -644,6 +658,7 @@ fn start(expr: &Expression) -> Span {
         | Expression::StringInterp { token, .. }
         | Expression::Diverge { token, .. }
         | Expression::DivergeEach { token, .. }
+        | Expression::Old { token, .. }
         | Expression::Converge { token, .. } => token.span,
     }
 }
@@ -728,7 +743,9 @@ impl<'a> Checker<'a> {
             Expression::Array { .. } => "ARRAY",
             Expression::TupleLiteral { .. } => "TUPLE",
             Expression::MapLiteral { .. } => "MAP",
-            Expression::Grouped(inner) => return self.ty(inner, next),
+            Expression::Grouped(inner) | Expression::Old { value: inner, .. } => {
+                return self.ty(inner, next);
+            }
             Expression::Prefix {
                 operator, right, ..
             } if operator == "-" => {

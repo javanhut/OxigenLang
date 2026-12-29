@@ -198,9 +198,38 @@ withdraw(10, 50)     // error[E0042]: `withdraw` requires amount <= balance
 - Each condition is any expression. A function can have several of each clause.
 - `requires` runs before the body, after defaults are filled in. `ensures` runs
   before every return, `give` included, and sees the parameters as they are then.
+  Use `old(...)` for what they were before.
 - In a method, conditions can use the struct's fields.
 - A broken contract is an ordinary runtime error, so `guard` can catch it.
-- `requires`, `ensures` and `result` are ordinary names everywhere else.
+- `requires`, `ensures`, `result` and `old` are ordinary names everywhere else.
+
+`old(value)` in an `ensures` is what `value` was when the function was called:
+
+```oxi
+struct Account { balance <int> }
+
+Account includes {
+    fun deposit(amount <int>)
+        requires amount > 0
+        ensures balance == old(balance) + amount
+    {
+        balance += amount
+    }
+}
+
+fun add_item(items <array>, item)
+    ensures len(items) == old(len(items)) + 1
+{
+    push(items, item)
+}
+```
+
+- It takes any expression, evaluated once per call, after `requires` passes and
+  before the body.
+- Arrays, maps, sets and structs are copied all the way down, as `lock` does, so
+  `old(items)` keeps the original contents. `old(len(items))` avoids the copy.
+- It can read parameters, fields and outer variables, but not `result` or a name
+  the condition itself introduces.
 
 With `#[indent]`, the colon goes after the last clause, and the body is indented
 like the clauses:

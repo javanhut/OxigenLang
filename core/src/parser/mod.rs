@@ -1,6 +1,6 @@
 use crate::ast::{
-    ChooseArm, Contract, Expression, Identifier, ModulePath, OptionArm, Program, Statement,
-    StringInterpPart, TypeAnnotation, TypedParam,
+    ChooseArm, Contract, Expression, Identifier, ModulePath, OldValue, OptionArm, Program,
+    Statement, StringInterpPart, TypeAnnotation, TypedParam,
 };
 use crate::lexer::Lexer;
 use crate::token::{Span, Token, TokenType};
@@ -96,6 +96,19 @@ pub struct Parser {
     /// Set while parsing the expression in front of a block (`each x in items`,
     /// `repeat when ok`), where `items {}` is the name and an empty body.
     in_block_header: bool,
+    old_scope: OldScope,
+    /// The `id` the next `old(...)` gets.
+    next_old_id: usize,
+}
+
+/// What `old(...)` means at the current position.
+enum OldScope {
+    /// An ordinary call.
+    Outside,
+    /// An entry value of the `ensures` condition being parsed.
+    Condition(Vec<OldValue>),
+    /// An error: the position is already inside an `old(...)`.
+    Value,
 }
 
 /// How deeply statements, blocks and expressions may nest.
@@ -139,6 +152,8 @@ impl Parser {
             type_outer_closed: false,
             type_close_extra: false,
             in_block_header: false,
+            old_scope: OldScope::Outside,
+            next_old_id: 0,
         };
 
         p.register_prefix(TokenType::Ident, Parser::parse_identifier);
@@ -1084,6 +1099,12 @@ impl Parser {
 
     fn parse_identifier(&mut self) -> Option<Expression> {
         let tok = self.curr_token.clone();
+        if tok.literal == "old"
+            && self.peek_token.token_type == TokenType::LParen
+            && !matches!(self.old_scope, OldScope::Outside)
+        {
+            return self.parse_old(tok);
+        }
         let ident = Identifier {
             token: tok.clone(),
             value: tok.literal,
@@ -1868,19 +1889,75 @@ impl Parser {
             let token = self.curr_token.clone();
             self.next_token();
             let from = self.curr_token.span.start.offset;
-            let condition = self.parse_block_header()?;
-            let to = self.curr_token.span.end.offset;
-            let text = match self.source.get(from..to) {
-                Some(text) => text,
-                None => "its condition",
+            let (condition, old_values) = if ensures {
+                self.parse_ensures_condition()
+            } else {
+                (self.parse_block_header(), Vec::new())
             };
+            let condition = condition?;
+            let to = self.curr_token.span.end.offset;
+            let text = self.source.get(from..to).unwrap_or("its condition");
             contracts.push(Contract {
                 token,
                 ensures,
                 condition,
                 text: text.split_whitespace().collect::<Vec<_>>().join(" "),
+                old_values,
             });
         }
+    }
+
+    /// An `ensures` condition and the `old(...)` values in it.
+    fn parse_ensures_condition(&mut self) -> (Option<Expression>, Vec<OldValue>) {
+        let outer = std::mem::replace(&mut self.old_scope, OldScope::Condition(Vec::new()));
+        let condition = self.parse_block_header();
+        match std::mem::replace(&mut self.old_scope, outer) {
+            OldScope::Condition(values) => (condition, values),
+            OldScope::Outside | OldScope::Value => (condition, Vec::new()),
+        }
+    }
+
+    /// `old(value)`, with `token` the `old` and the `(` next.
+    fn parse_old(&mut self, token: Token) -> Option<Expression> {
+        self.next_token();
+        let outer = std::mem::replace(&mut self.old_scope, OldScope::Value);
+        let parsed = self.parse_call_args();
+        self.old_scope = outer;
+        let (mut args, named_args) = parsed?;
+        let value = match args.pop() {
+            Some(value) if args.is_empty() && named_args.is_empty() => value,
+            _ => {
+                self.errors.push(diag_hint(
+                    codes::WRONG_ARGUMENT_COUNT,
+                    token.span,
+                    "`old` takes exactly one value",
+                    "write `old(n)` for what `n` was when the function was called",
+                ));
+                return None;
+            }
+        };
+        let id = self.next_old_id;
+        match &mut self.old_scope {
+            OldScope::Condition(values) => values.push(OldValue {
+                id,
+                value: value.clone(),
+            }),
+            OldScope::Outside | OldScope::Value => {
+                self.errors.push(diag_hint(
+                    codes::UNEXPECTED_TOKEN,
+                    token.span,
+                    "`old` cannot be used inside another `old`",
+                    "everything inside `old(...)` is already read on entry, so drop the inner one",
+                ));
+                return None;
+            }
+        }
+        self.next_old_id += 1;
+        Some(Expression::Old {
+            token,
+            id,
+            value: Box::new(value),
+        })
     }
 
     /// Parse a single function parameter: `name`, `name? <type>`, `name <type> = default`

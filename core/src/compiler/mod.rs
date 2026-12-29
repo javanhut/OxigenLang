@@ -245,6 +245,9 @@ struct CompilerFrame {
     return_type: Option<u16>,
     /// The function's `ensures` clauses, checked before every `Return`.
     ensures: Vec<Contract>,
+    /// While an `ensures` condition is compiled, the height of `locals` below
+    /// its `result`. Locals from here up exist only in the condition.
+    condition_floor: usize,
     /// Every `SetLocal` emitted: `(offset, slot, lock of the binding written)`.
     /// `finalize_local_locks` uses it to re-attach each typed binding's lock to its
     /// own writes.
@@ -283,10 +286,17 @@ impl CompilerFrame {
             each_body_depth: 0,
             return_type: None,
             ensures: Vec::new(),
+            condition_floor: 0,
             local_writes: Vec::new(),
             temps: 0,
         }
     }
+}
+
+/// The local holding the entry value of the `old(...)` numbered `id`. Not a
+/// name a program can write.
+fn old_local(id: usize) -> String {
+    format!("old#{id}")
 }
 
 /// Compiles an AST into bytecode.
@@ -1326,6 +1336,7 @@ impl Compiler {
             | Expression::StringInterp { token, .. }
             | Expression::Diverge { token, .. }
             | Expression::DivergeEach { token, .. }
+            | Expression::Old { token, .. }
             | Expression::Converge { token, .. }
             | Expression::EnumVariantConstruct { token, .. } => token.span.line() as u32,
             Expression::Ident(ident) => ident.token.span.line() as u32,
@@ -1396,6 +1407,7 @@ impl Compiler {
             | Expression::StringInterp { token, .. }
             | Expression::Diverge { token, .. }
             | Expression::DivergeEach { token, .. }
+            | Expression::Old { token, .. }
             | Expression::Converge { token, .. }
             | Expression::EnumVariantConstruct { token, .. } => token.span.column() as u32,
             Expression::Ident(ident) => ident.token.span.column() as u32,
@@ -2630,6 +2642,7 @@ impl Compiler {
                     token, variable, iterable, body,
                 ));
             }
+            Expression::Old { token, id, value } => self.compile_old(token, *id, value),
             Expression::Converge {
                 token,
                 task,
@@ -3941,6 +3954,11 @@ impl Compiler {
         for contract in contracts.iter().filter(|c| !c.ensures) {
             self.compile_contract(contract);
         }
+        for old in contracts.iter().flat_map(|c| &c.old_values) {
+            self.compile_expression(&old.value);
+            self.emit_op(OpCode::Lock, line);
+            self.add_local(&old_local(old.id), BindingKind::Mutable, None);
+        }
 
         if body.is_empty() {
             self.emit_op(OpCode::None, line);
@@ -4004,6 +4022,7 @@ impl Compiler {
             // The returned value is on top of the stack: name it `result`.
             self.with_held_as_locals(|c| {
                 c.begin_scope();
+                c.current_frame_mut().condition_floor = c.current_frame().locals.len();
                 c.add_local("result", BindingKind::Mutable, None);
                 for contract in &ensures {
                     c.compile_contract(contract);
@@ -4015,6 +4034,46 @@ impl Compiler {
             self.current_frame_mut().ensures = ensures;
         }
         self.emit_op(OpCode::Return, line);
+    }
+
+    /// Reads the entry value `old(value)` stands for. A name in `value` that
+    /// only the condition binds is an error.
+    fn compile_old(&mut self, token: &Token, id: usize, value: &Expression) {
+        let stored = old_local(id);
+        let holder = self
+            .frames
+            .iter()
+            .rposition(|f| f.locals.iter().any(|l| l.name == stored));
+        if let Some(holder) = holder {
+            let floor = self.frames[holder].condition_floor;
+            let bound_here = |name: &str| {
+                let own = self.frames[holder].locals.iter().skip(floor);
+                let inner = self.frames[holder + 1..].iter().flat_map(|f| &f.locals);
+                own.chain(inner).any(|l| l.name == name)
+            };
+            let bad = crate::typecheck::names_in(value)
+                .into_iter()
+                .find(|n| bound_here(&n.value));
+            if let Some(name) = bad {
+                let span = name.token.span;
+                if !self.errors.iter().any(|e| e.span == Some(span)) {
+                    self.report(
+                        Diagnostic::error(
+                            codes::UNDEFINED_NAME,
+                            span,
+                            format!("`old` cannot read `{}`", name.value),
+                        )
+                        .label("this has no value when the function is called")
+                        .help("`old(...)` can read parameters, fields and outer variables"),
+                    );
+                }
+                return;
+            }
+        }
+        self.compile_expression(&Expression::Ident(Identifier {
+            token: token.clone(),
+            value: stored,
+        }));
     }
 
     /// Evaluates a contract's condition and fails unless it holds.
