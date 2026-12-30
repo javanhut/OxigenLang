@@ -402,6 +402,9 @@ pub struct VM {
     module_cache: HashMap<PathBuf, Rc<ObjModule>>,
     import_stack: Vec<PathBuf>,
     pub is_main_context: bool,
+    /// While this VM loads a module: the closures created so far that have no
+    /// module scope yet. The scope exists only once loading ends.
+    unscoped_closures: Option<Vec<std::rc::Weak<ObjClosure>>>,
 
     source: String,
 
@@ -510,6 +513,7 @@ impl VM {
             module_cache: HashMap::new(),
             import_stack: Vec::new(),
             is_main_context: true,
+            unscoped_closures: None,
             source: String::new(),
             script_args: Vec::new(),
             error_handlers: Vec::new(),
@@ -1793,6 +1797,17 @@ impl VM {
             upvalue_int_kinds: uv_kinds,
             upvalue_int_values: uv_values,
         });
+        if closure.module_globals.scope_ptr().is_null()
+            && let Some(unscoped) = &mut self.unscoped_closures
+        {
+            // Forget dropped closures before growing, so a loop that makes
+            // many short-lived ones does not keep their memory.
+            if unscoped.len() == unscoped.capacity() {
+                unscoped.retain(|c| c.strong_count() > 0);
+                unscoped.reserve(unscoped.len().max(16));
+            }
+            unscoped.push(Rc::downgrade(&closure));
+        }
         self.push(Value::Closure(closure));
         Ok(())
     }
@@ -5240,6 +5255,7 @@ impl VM {
         sub_vm.set_source(&source);
         sub_vm.set_file(module_path.clone());
         sub_vm.is_main_context = false;
+        sub_vm.unscoped_closures = Some(Vec::new());
         self.import_stack.push(module_path.clone());
         sub_vm.import_stack = self.import_stack.clone();
         sub_vm.module_cache = std::mem::take(&mut self.module_cache);
@@ -5270,15 +5286,17 @@ impl VM {
         })?;
 
         let scope = Rc::new(ModuleScope::from_slots(std::mem::take(&mut sub_vm.globals)));
+        for closure in sub_vm.unscoped_closures.take().into_iter().flatten() {
+            if let Some(closure) = closure.upgrade() {
+                closure.module_globals.set_scope(Some(Rc::clone(&scope)));
+            }
+        }
         for (_, value) in scope.slots.iter() {
-            match value.repr() {
-                ValueRepr::Closure(closure) => {
-                    closure.module_globals.set_scope(Some(Rc::clone(&scope)));
-                }
-                ValueRepr::StructDef(def) => {
-                    def.module_globals.set_scope(Some(Rc::clone(&scope)));
-                }
-                _ => {}
+            // A struct imported by name already has its defining module's scope.
+            if let ValueRepr::StructDef(def) = value.repr()
+                && def.module_globals.scope_ptr().is_null()
+            {
+                def.module_globals.set_scope(Some(Rc::clone(&scope)));
             }
         }
         let module = Rc::new(ObjModule::with_scope(
